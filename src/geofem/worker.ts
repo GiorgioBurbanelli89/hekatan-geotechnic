@@ -4,7 +4,7 @@
 import { GeoFem, GeoModel, StageResult } from "./solver";
 import { GeoFemWasm } from "./geofemWasm";
 import { subModeloSrm, resultadoCompleto, type SubModelo } from "./submodelo";
-import { correrDinamico, DynIn, DynOut } from "../dyn/dinamico";
+import { correrDinamico, correrDinamicoWasm, DynIn, DynOut } from "../dyn/dinamico";
 
 export type WorkerIn = { type: "run"; model: GeoModel; stageIdx: number[]; engine?: "wasm" | "ts" } | { type: "dyn"; model: GeoModel; opts: DynIn };
 export type WorkerOut =
@@ -16,15 +16,23 @@ export type WorkerOut =
   | { type: "done"; seconds: number }
   | { type: "error"; message: string };
 
+/** huella FNV-1a de los números de la malla (bits exactos de cada double) */
+function huella(...vs: ArrayLike<number>[]): string {
+  let h = 0x811c9dc5 | 0, n = 0; const f = new Float64Array(1), b = new Uint32Array(f.buffer);
+  for (const v of vs) { n += v.length; for (let i = 0; i < v.length; i++) { f[0] = v[i]; h = Math.imul(h ^ b[0], 16777619); h = Math.imul(h ^ b[1], 16777619); } h = Math.imul(h ^ v.length, 16777619); }
+  return (h >>> 0).toString(16) + ":" + n;
+}
 let fem: GeoFem | GeoFemWasm | null = null;
 let femKey = "";
 
 self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
   const msg = ev.data;
   const post = (m: WorkerOut, tr: Transferable[] = []) => (self as unknown as Worker).postMessage(m, tr);
-  if (msg.type === "dyn") {   // DINÁMICO LINEAL (motor TS: el WASM no tiene dinámico). Cancelar = terminar el Worker.
+  if (msg.type === "dyn") {   // DINÁMICO LINEAL en C++ (WASM; = TS bit a bit, tests/dinamico_wasm.ts). TS solo si el WASM no carga. Cancelar = terminar el Worker.
     try {
-      const r = correrDinamico(msg.model, msg.opts, (frac, fase) => post({ type: "dynprog", frac, fase }));
+      const prog = (frac: number, fase: string) => post({ type: "dynprog", frac, fase });
+      let r: DynOut;
+      try { r = await correrDinamicoWasm(msg.model, msg.opts, prog); } catch (e) { if (/singular/.test((e as Error).message)) throw e; r = correrDinamico(msg.model, msg.opts, prog); }
       post({ type: "dyndone", result: r }, [...r.snapU.map((a) => a.buffer), r.envU.buffer]);
     } catch (e) { post({ type: "error", message: (e as Error).message }); }
     return;
@@ -33,11 +41,13 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
   const log = (line: string) => post({ type: "log", line });
   try {
     const t0 = performance.now();
-    // cambio de material por etapa y SRM dentro de un modelo por etapas: solo en el motor TS (el WASM no los tiene)
-    const soloTs = msg.model.stages.some((st) => st.emat || st.srm) || (!!msg.model.inicial && msg.model.inicial !== "gravedad");
-    const want = soloTs ? "ts" : msg.engine ?? "wasm";
+    // TODO en el WASM (1-dic-2026): también el cambio de material por etapa, el estado inicial K0 y la SRM de la etapa (submodelo)
+    const want = msg.engine ?? "wasm";
     // la malla, B, detJ·w y la banda no cambian con los sliders de φ/c/q/ancla: se reutilizan (γ y E sí rehacen)
-    const key = want + "|" + JSON.stringify(msg.model.MAT.map((r) => [r[0], r[1], r[4]])) + "|" + msg.model.X.length + "|" + msg.model.ELE.length;
+    // (el Worker ahora es PERSISTENTE: la clave lleva una huella de la malla entera, no solo cuántos nudos/elementos hay — un slider de
+    // geometría con el mismo número de nudos no puede reutilizar la malla vieja)
+    const m0 = msg.model;
+    const key = want + "|" + JSON.stringify(m0.MAT.map((r) => [r[0], r[1], r[4]])) + "|" + huella(m0.X, m0.Y, m0.ELE.flat(), m0.EMAT, m0.FIXED) + "|" + JSON.stringify([m0.RIGID, m0.MODEL, m0.MATNAMES, m0.srmContinua, m0.TIES?.length]);
     if (!fem || femKey !== key) {
       fem = null;
       if (want === "wasm") { try { fem = await GeoFemWasm.create(msg.model, log); } catch (e) { log(`(WASM no disponible: ${(e as Error).message}; usando el motor TS)`); } }
@@ -56,7 +66,9 @@ self.onmessage = async (ev: MessageEvent<WorkerIn>) => {
       }
       fem.srmExterno = (si) => { const q = porEtapa.get(si); if (!q) return null; q.w.setLog(log); const r = q.w.run(q.s.model)[0]; return resultadoCompleto(r, q.s, m, si); };
     }
-    fem.run(msg.model, msg.stageIdx, (r: StageResult, index: number) => post({ type: "stage", index, result: r }));
+    // resultados con sus Float64Array TRANSFERIDOS (sin copia): u, u_el, peldaños y los campos por punto de Gauss
+    const tr = (r: StageResult): Transferable[] => { const s = new Set<ArrayBuffer>(); for (const a of [r.u, r.uel, r.u1, r.sig1, r.epl1, r.eps1, r.uIni, r.falla?.sig, r.falla?.epl, r.falla?.eps, r.falla?.plas, ...r.steps.map((q) => q.u)]) if (a && a.buffer instanceof ArrayBuffer && a.byteLength) s.add(a.buffer); return [...s]; };
+    fem.run(msg.model, msg.stageIdx, (r: StageResult, index: number) => post({ type: "stage", index, result: r }, fem instanceof GeoFemWasm ? tr(r) : []));
     for (const w of subs) w.destroy();
     post({ type: "done", seconds: (performance.now() - t0) / 1000 });
   } catch (e) {

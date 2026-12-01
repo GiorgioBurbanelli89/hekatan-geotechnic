@@ -101,6 +101,21 @@ Dinámico LINEAL (`GeoFem.modes()`, `GeoFem.dynamic()`: masa consistente, subesp
 con la misma malla (`tests/datos/columna_abaqus.json`) y la referencia `tools/dinamico/columna_ref.py`: masa, 3 frecuencias,
 masa efectiva y u_x(t) de la coronación a 4 decimales. El espejo C++/WASM aún no tiene el dinámico.
 
+## Motor C++ → WASM (todo el cálculo, 1-dic-2026)
+
+`src/geofem/cpp/geofem.cpp` (emscripten, `bash build_wasm.sh`) hace TODO el FEM del navegador y del APK; `solver.ts` queda como
+referencia y respaldo. Sin Pyodide ni numpy. Desde el 1-dic-2026 también: construcción por etapas con **cambio de material**
+(`asigna=`), estado inicial **K0** y **K0 + paso nulo**, u de la fase inicial, **excavación gradual**, la **SRM de la etapa**
+(`srm=1`, submodelo en el mismo WASM) y el **dinámico lineal** (masa, modos por subespacio, Newmark/HHT, empuje).
+La LU de banda (réplica del skyline de GEO5, no Eigen: con Eigen cambiaría el redondeo y se perdería GEO5 a 12 cifras) recorre
+solo el **perfil** de cada fila: saltar ceros exactos no cambia ni un bit.
+
+```
+npx tsx tests/etapas_wasm_completo.ts   # etapas: WASM = TS (Δu, Δσ = 0.0 exacto; FS igual a 6 decimales)
+npx tsx tests/dinamico_wasm.ts          # dinámico lineal: WASM = TS bit a bit (modos, historias, empuje, fotos)
+npx tsx tests/bench_motores.ts          # tiempos por etapa TS / WASM
+```
+
 ## Licencia
 
 MIT — ver [LICENSE](LICENSE). Puedes usar, copiar y modificar el código; solo conserva el aviso de copyright.

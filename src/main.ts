@@ -476,7 +476,7 @@ function setBase(m: GeoModel, only?: number[]) {
   selN.value = String(m.stages.length);
   selStage.innerHTML = m.stages.map((s, i) => `<option value="${i}">${s.name}</option>`).join("");
   buildStageTabs();
-  if (!only) selStage.value = "0"; selStep.innerHTML = "";
+  if (!only) { selStage.value = "0"; reajustarEscala(); } selStep.innerHTML = "";
   dStage.innerHTML = m.stages.map((s, i) => `<option value="${i}">${s.name}</option>`).join("");
   plot.draw({ field: "dx", vals: new Float64Array(m.X.length), title: m.name || "", stage: 0, showMesh: true });
   draw.setMap(plot.mapping());
@@ -576,13 +576,25 @@ function stageLoads(si: number): Float64Array {
 }
 
 /** factor de la deformada según el modo (GEO5: undeformed · deformed by magnitude · deformed by coefficient) */
-function factorDeformada(u: Float64Array, uel: Float64Array | undefined): number {
+// ESCALA FIJA (Jorge, 1-dic-2026: «al cambiar la carga siempre debe haber cambio visual, no solo de números»). Normalizar la
+// deformada a u_max y los colores a min..max de CADA cálculo hace que, en lineal, doble carga = mismo dibujo. El primer cálculo fija
+// un factor redondo (1, 2 o 5·10ⁿ) y el rango de colores de cada campo/etapa; los siguientes los reutilizan. Se reinician al abrir
+// otro modelo (setBase sin `only`) o con el botón «Reajustar escala y colores».
+const chkDefFijo = $<HTMLInputElement>("defFijo"), chkColFijo = $<HTMLInputElement>("colFijo");
+const escala = { def: new Map<number, number>(), col: new Map<string, [number, number]>() };
+function reajustarEscala() { escala.def.clear(); escala.col.clear(); }
+const redondo = (f: number) => { const p = 10 ** Math.floor(Math.log10(f)), m = f / p; return (m >= 5 ? 5 : m >= 2 ? 2 : 1) * p; };
+function factorDeformada(u: Float64Array, uel: Float64Array | undefined, si = visibleStage()): number {
   if (selDefMode.value === "none") return 0;
   if (selDefMode.value === "coef") return parseFloat(inpDef.value) || 0;
+  if (chkDefFijo.checked && escala.def.has(si)) return escala.def.get(si)!;
   // «por magnitud»: el mayor desplazamiento del mecanismo se dibuja como el 3 % del ancho del modelo (aprox.; falta medir el de GEO5)
   let mx = 0; for (let i = 0; i < model!.X.length; i++) { const a = u[2 * i] - (uel?.[2 * i] ?? 0), b = u[2 * i + 1] - (uel?.[2 * i + 1] ?? 0); mx = Math.max(mx, Math.hypot(a, b)); }
   const ancho = Math.max(...model!.X) - Math.min(...model!.X);
-  return mx > 1e-12 ? 0.03 * ancho / mx : 0;
+  if (!(mx > 1e-12)) return 0;
+  const f = redondo(0.03 * ancho / mx);
+  if (chkDefFijo.checked) escala.def.set(si, f);
+  return f;
 }
 
 /** puntos del agua como texto editable: freático «x,z x,z …»; presión de poros: una línea «u x,z x,z …» por isolínea (la misma sintaxis del .hgeo) */
@@ -647,14 +659,17 @@ function redraw() {
     : tensSt && si === 0 && desp ? `fase inicial (${iniTxt}): desplazamientos = 0 mm en toda la malla\n${model.inicial && model.inicial !== "gravedad" ? "el procedimiento K0 no calcula desplazamientos" : "GEO5 los reinicia a 0 para las etapas siguientes"} · los esfuerzos σ sí están: pestaña Esfuerzos`
     : `${FIELD_LABEL[kind]} = ${(Number.isFinite(vmn) ? vmn : 0).toFixed(2)} ${FIELD_UNIT[kind]} en toda la malla${kind === "u" ? " (sin agua)" : kind === "Edpl" ? (conSrm && !enFalla ? ": 0 puntos plásticos en el estado de SERVICIO (SRF = 1) · la zona plástica aparece en el estado de falla" : " (ningún punto plástico en esta etapa)") : ""}`;
   const lab = `${FIELD_LABEL[kind]} [${FIELD_UNIT[kind]}]` + (conSrm && stepIdx < 0 ? (enFalla ? ` · estado de FALLA (SRF = ${srf.toFixed(4)})` : " · estado de servicio (SRF = 1)") : stress && !tensSt ? " · estado de tensión SRF=1" : "") + (nPlas >= 0 && enFalla ? ` · ${nPlas} puntos plásticos` : "");
-  const rango = plot.draw({
+  const claveCol = `${si}|${kind}|${stepIdx}|${enFalla ? "f" : servicioU ? "s" : ""}`, rangoFijo = chkColFijo.checked && !analitico ? escala.col.get(claveCol) : undefined;
+  const fDef = factorDeformada(u, uRef, si);
+  const rango = plot.draw({ rango: rangoFijo,
     field: kind, vals, stage: si, Fst: stageLoads(si), showMesh: chkMesh.checked, numeros: (document.getElementById("numeros") as HTMLSelectElement | null)?.value as "" | "nudos" | "elementos" | "ambos", gwt: model.agua && chkAgua.checked ? model.agua.gwt : undefined, isolineas: aguaIsolineas(), surface: selSurf.value as "iso" | "line" | "none",
     title: `${model.name || "Talud"} · ${st.name}${tensSt && si === 0 ? ` (${iniTxt}${notaIni}${st.desequilibrio ? `, desequilibrio máx ${st.desequilibrio.max.toFixed(1)} kN${st.desequilibrio.nulo ? " → paso nulo" : ""}` : ""})` : ""} - ${lab}  ${tensSt ? `construcción por etapas · etapa ${si + 1} de ${stages.length} · ${(st.alcanzada ?? 1) < 1 ? `NO CONVERGE: carga alcanzada ${(100 * (st.alcanzada ?? 0)).toFixed(1)} %` : "equilibrio"}` : st.steps.length ? `SRF=${srf.toFixed(4)}  FS=${st.fs.toFixed(4)}${st.fs < 1 ? "  (FS < 1: inestable)" : ""}` : "FALLA con los parámetros reales (FS < 1)"}` + (st.geo5 ? `  (GEO5 ${st.geo5.toFixed(2)})` : "") + (st.stale ? "  ⟳ desactualizada" : ""),
-    puntos, marcas: marcasAna, deformScale: factorDeformada(u, uRef), u, uel: uRef, active: model.stages[si]?.active, emat: model.stages[si]?.emat, planoNota,
+    puntos, marcas: marcasAna, deformScale: fDef, u, uel: uRef, active: model.stages[si]?.active, emat: model.stages[si]?.emat, planoNota,
   });
+  if (chkColFijo.checked && !analitico && !rangoFijo && rango.real && rango.real[1] - rango.real[0] > 1e-9) escala.col.set(claveCol, rango.real);
   draw.setMap(plot.mapping());
   (window as unknown as { __geoMap: unknown }).__geoMap = plot.mapping();   // para el arnés puppeteer (clics en coordenadas del mundo)
-  (window as unknown as { __lastRange: unknown }).__lastRange = { ...rango, field: kind, stage: si, unit: FIELD_UNIT[kind], planoNota: planoNota ?? null };   // barra de color (para comprobar campo a campo y etapa a etapa)
+  (window as unknown as { __lastRange: unknown }).__lastRange = { ...rango, defFactor: fDef, field: kind, stage: si, unit: FIELD_UNIT[kind], planoNota: planoNota ?? null };   // barra de color (para comprobar campo a campo y etapa a etapa)
 }
 
 function fillStepSelect() {
@@ -669,10 +684,18 @@ const calcEl = $<HTMLDivElement>("calc"); let calcT0 = 0, calcN = 0, calcK = 0, 
 const fmtMs = (ms: number) => ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s (${Math.round(ms).toLocaleString("es")} ms)`;
 function calcStart(n: number) {
   calcT0 = performance.now(); calcN = n; calcK = 0; clearTimeout(calcHide); calcEl.hidden = false; calcEl.className = "on";
-  clearInterval(calcTimer); calcTimer = window.setInterval(() => { calcEl.textContent = `⏳ calculando etapa ${Math.min(calcK + 1, calcN)} de ${calcN} · ${fmtMs(performance.now() - calcT0)}`; }, 50);
+  clearInterval(calcTimer); calcTimer = window.setInterval(() => { calcEl.textContent = `⏳ calculando etapa ${Math.min(calcK + 1, calcN)} de ${calcN} · ${fmtMs(performance.now() - calcT0)} · ✖`; }, 50);
   calcEl.textContent = `⏳ calculando etapa 1 de ${n} · 0 ms`;
+  calcEl.title = "clic: cancelar el cálculo";
 }
 function calcStage() { calcK++; }
+// CANCELAR (cálculo no lineal largo): clic en el indicador → se termina el Worker; lo ya calculado se queda
+calcEl.addEventListener("click", () => {
+  if (!busy) return;
+  worker?.terminate(); worker = null; busy = false; clearInterval(calcTimer);
+  calcEl.className = "err"; calcEl.textContent = `✖ cancelado tras ${fmtMs(performance.now() - calcT0)}`; fsTable();
+  clearTimeout(calcHide); calcHide = window.setTimeout(() => { calcEl.hidden = true; }, 4000);
+});
 function calcDone(err: boolean) {
   clearInterval(calcTimer); const ms = performance.now() - calcT0;
   calcEl.className = err ? "err" : "ok"; calcEl.textContent = err ? `✖ error tras ${fmtMs(ms)}` : `✓ listo · ${calcN} etapa${calcN === 1 ? "" : "s"} en ${fmtMs(ms)}`;
@@ -682,10 +705,12 @@ function run(idx: number[]) {
   if (!base) return;
   model = currentModel();
   plot?.setModel(model);
+  const busyPrev = busy;
   busy = true; logEl.textContent = ""; fsTable();
   calcStart(idx.length);
-  worker?.terminate();
-  worker = new Worker(new URL("./geofem/worker.ts", import.meta.url), { type: "module" });
+  // Worker PERSISTENTE (como Struct): libre → se reutiliza (el WASM ya cargado y la malla, B y la banda en su caché: un slider de φ/c/q
+  // no los rehace); ocupado → se termina (cancela el cálculo anterior) y se crea otro
+  if (busyPrev || !worker) { worker?.terminate(); worker = new Worker(new URL("./geofem/worker.ts", import.meta.url), { type: "module" }); }
   const t0 = performance.now();
   worker.onmessage = (ev: MessageEvent<WorkerOut>) => {
     const m = ev.data;
@@ -910,6 +935,8 @@ inpRu.addEventListener("change", () => { for (const st of stages) if (st) st.sta
 chkAgua.addEventListener("change", () => { for (const st of stages) if (st) st.stale = true; if (chkAuto.checked) run([visibleStage()]); else redraw(); });
 for (const el of [selField, selStep, chkMesh, inpDef, selSurf, selMeshMode, selDefMode, $<HTMLSelectElement>("numeros")]) el.addEventListener("change", redraw);
 inpDef.addEventListener("input", redraw);
+for (const el of [chkDefFijo, chkColFijo]) el.addEventListener("change", () => { reajustarEscala(); redraw(); });
+$<HTMLButtonElement>("reajustar").addEventListener("click", () => { reajustarEscala(); redraw(); });
 engancharMuro(() => actualizarMuro(def, visibleStage()));
 engancharDinamico({ modelo: () => base, def: () => def, plot: () => plot, canvas, redibujarEstatico: () => redraw() });
 edText.value = DEMO04_HGEO;

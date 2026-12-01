@@ -3,11 +3,17 @@
 import { fgConAgua, extraAguaEtapa } from "./agua";
 import type { GeoModel, StageResult, Log, DynNLOptions, DynNLResult } from "./solver";
 import { GEO5_SRM, RIGID_E, RIGID_NU, srmBits, historyFn } from "./solver";
+import { subModeloSrm, resultadoCompleto } from "./submodelo";
 // @ts-ignore — módulo generado por emcc (build_wasm.sh)
 import createModule from "./built/geofem.js";
 
 type Mod = {
-  HEAPF64: Float64Array; HEAP32: Int32Array;
+  HEAPF64: Float64Array; HEAP32: Int32Array; HEAPF32: Float32Array;
+  _geofem_modes: (h: number, nm: number, g: number, tol: number, maxit: number, outF: number, outMef: number, out: number) => number;
+  _geofem_dyn_init: (h: number, par: number, ag: number, nst: number, watch: number, nw: number, empE: number, ne: number, empN: number, nn: number) => number;
+  _geofem_dyn_steps: (d: number, k: number) => number; _geofem_dyn_hist: (d: number) => number; _geofem_dyn_ed: (d: number) => number;
+  _geofem_dyn_env: (d: number) => number; _geofem_dyn_snaps: (d: number) => number; _geofem_dyn_snapt: (d: number) => number;
+  _geofem_dyn_nsnap: (d: number) => number; _geofem_dyn_peso: (d: number) => number; _geofem_dyn_free: (d: number) => void;
   geoLog?: (s: string) => void;
   _geofem_create: (nn: number, ne: number, X: number, Y: number, ELE: number, EMAT: number, nfixed: number, FIXED: number, nmat: number, MAT: number) => number;
   _geofem_set_mat: (h: number, MAT: number) => void;
@@ -21,6 +27,9 @@ type Mod = {
   _geofem_run_stage: (h: number, F: number, u: number, uel: number, srf: number, stepsU: number, maxSteps: number) => number;
   _geofem_run_staged: (h: number, act: number, F: number, first: number, u: number) => number;
   _geofem_alcanzada: (h: number) => number;
+  _geofem_run_staged2: (h: number, act: number, F: number, first: number, emat: number, u: number) => number;
+  _geofem_set_inicial: (h: number, modo: number, K0: number, n: number) => void;
+  _geofem_uini: (h: number, out: number) => number; _geofem_deseq: (h: number, out: number) => void;
   _geofem_dynamic_nl: (h: number, par: number, edyn: number, rho: number, rayMat: number, times: number, acc: number, nst: number, sig0: number, watchDof: number, nwatch: number, outHist: number, outU: number, outIters: number, outEtaMin: number) => number;
   _geofem_destroy: (h: number) => void;
   _geofem_alloc: (n: number) => number; _geofem_alloc_i: (n: number) => number; _geofem_free: (p: number) => void;
@@ -48,8 +57,9 @@ export class GeoFemWasm {
     log(`cargas: gravedad Fy=${sFg.toFixed(3)} (recalculada ${sFg2.toFixed(3)}, dif max ${dmax.toExponential(2)}) | sobrecarga Fy=${sFs.toFixed(3)} | ancla Fx=${sFax.toFixed(3)} Fy=${sFay.toFixed(3)} kN`);
   }
 
-  static async create(m: GeoModel, log: Log = () => {}): Promise<GeoFemWasm> {
-    const mod = await loadWasm();
+  static async create(m: GeoModel, log: Log = () => {}): Promise<GeoFemWasm> { return GeoFemWasm.crearCon(await loadWasm(), m, log); }
+  /** lo mismo con el módulo ya cargado (submodelos de la SRM por etapa, sin await) */
+  static crearCon(mod: Mod, m: GeoModel, log: Log = () => {}): GeoFemWasm {
     mod.geoLog = log;
     const nn = m.X.length, ne = m.ELE.length, nmat = m.MAT.length;
     const pX = mod._geofem_alloc(nn), pY = mod._geofem_alloc(nn), pE = mod._geofem_alloc_i(6 * ne), pM = mod._geofem_alloc_i(ne);
@@ -72,6 +82,43 @@ export class GeoFemWasm {
   }
 
   setLog(log: Log): void { this.log = log; this.mod.geoLog = log; }
+
+  /** Modos (= GeoFem.modes, subespacio + Jacobi, misma semilla): frecuencias, masa efectiva en x y masa total */
+  modes(nm = 3, g = 9.80665, tol = 1e-12, maxit = 200): { f: number[]; mefx: number[]; massTotal: number; iterations: number } {
+    const mod = this.mod, pF = mod._geofem_alloc(nm), pM = mod._geofem_alloc(nm), pO = mod._geofem_alloc(1);
+    mod.geoLog = this.log;
+    const it = mod._geofem_modes(this.h, nm, g, tol, maxit, pF, pM, pO);
+    const H = mod.HEAPF64, f = Array.from(H.subarray(pF >> 3, (pF >> 3) + nm)), mefx = Array.from(H.subarray(pM >> 3, (pM >> 3) + nm)), massTotal = H[pO >> 3];
+    for (const p of [pF, pM, pO]) mod._geofem_free(p);
+    return { f, mefx, massTotal, iterations: it };
+  }
+
+  /** Dinámico LINEAL (= GeoFem.dynamic + el onStep de correrDinamico) en C++, por tandas: `paso(k)` avanza k pasos y devuelve el
+   *  último calculado; `leer()` copia historias, empuje, envolvente y fotos; `liberar()` suelta la memoria del C++. */
+  dynLin(o: { alpha: number; dt: number; ray: [number, number] | null; g?: number; bRay: number; signo: number; cada: number; ag: Float64Array; watch: number[]; empE: number[]; empN: number[] }) {
+    const mod = this.mod, nst = o.ag.length - 1, ndof = this.ndof, nn = this.nn;
+    const put = (a: ArrayLike<number>) => { const p = mod._geofem_alloc(Math.max(a.length, 1)); mod.HEAPF64.set(a, p >> 3); return p; };
+    const puti = (a: number[]) => { const p = mod._geofem_alloc_i(Math.max(a.length, 1)); mod.HEAP32.set(a, p >> 2); return p; };
+    const pPar = put([o.alpha, o.dt, o.ray?.[0] ?? 0, o.ray?.[1] ?? 0, o.g ?? 9.80665, o.bRay, o.signo, o.cada, 0]), pAg = put(o.ag), pW = puti(o.watch), pE = puti(o.empE), pN = puti(o.empN);
+    mod.geoLog = this.log;
+    const d = mod._geofem_dyn_init(this.h, pPar, pAg, nst, pW, o.watch.length, pE, o.empE.length, pN, o.empN.length);
+    for (const p of [pPar, pAg, pW, pE, pN]) mod._geofem_free(p);
+    if (d < 0) throw new Error("K efectiva singular");
+    const nw = o.watch.length;
+    return {
+      paso: (k: number) => mod._geofem_dyn_steps(d, k),
+      leer: () => {
+        const H = mod.HEAPF64, ph = mod._geofem_dyn_hist(d) >> 3;
+        const hist = o.watch.map((_, j) => { const ux = new Float64Array(nst + 1), ax = new Float64Array(nst + 1); for (let s = 0; s <= nst; s++) { ux[s] = H[ph + (s * nw + j) * 2]; ax[s] = H[ph + (s * nw + j) * 2 + 1]; } return { ux, ax }; });
+        const pe = mod._geofem_dyn_ed(d) >> 3, Ed = Float64Array.from(H.subarray(pe, pe + nst + 1));
+        const pv = mod._geofem_dyn_env(d) >> 2, env = Float32Array.from(mod.HEAPF32.subarray(pv, pv + nn));
+        const ns = mod._geofem_dyn_nsnap(d), pt = mod._geofem_dyn_snapt(d) >> 3, ps = mod._geofem_dyn_snaps(d) >> 2;
+        const snapT = Array.from(H.subarray(pt, pt + ns)), snapU = Array.from({ length: ns }, (_, k) => Float32Array.from(mod.HEAPF32.subarray(ps + k * ndof, ps + (k + 1) * ndof)));
+        return { hist, Ed, env, snapT, snapU, peso: mod._geofem_dyn_peso(d) };
+      },
+      liberar: () => mod._geofem_dyn_free(d),
+    };
+  }
   /** libera la memoria del modelo en el WASM (los submodelos de la SRM por etapa se crean y destruyen en cada corrida) */
   destroy(): void { this.mod._geofem_destroy(this.h); }
 
@@ -111,19 +158,35 @@ export class GeoFemWasm {
   /** CONSTRUCCIÓN POR ETAPAS (Activity de GEO5): TODAS las etapas en orden, cada una desde el estado de la anterior.
    *  Análisis de tensiones (SRF = 1): no hay factor de seguridad (fs = NaN). El peso lo pone el motor (solo elementos activos). */
   runStaged(m: GeoModel, onStage?: (r: StageResult, index: number) => void): StageResult[] {
-    const mod = this.mod, ndof = this.ndof, ne = m.ELE.length;
-    const pMat = mod._geofem_alloc(6 * m.MAT.length); mod.HEAPF64.set(m.MAT.flat(), pMat >> 3); mod._geofem_set_mat(this.h, pMat); mod._geofem_free(pMat);
-    const pF = mod._geofem_alloc(ndof), pU = mod._geofem_alloc(ndof), pA = mod._geofem_alloc_i(ne);
+    const mod = this.mod, ndof = this.ndof, ne = m.ELE.length, nmat = m.MAT.length;
+    const pMat = mod._geofem_alloc(6 * nmat); mod.HEAPF64.set(m.MAT.flat(), pMat >> 3); mod._geofem_set_mat(this.h, pMat); mod._geofem_free(pMat);
+    // ESTADO INICIAL (gravedad · K0 · K0 + paso nulo), con el K0 por material resuelto aquí con la MISMA regla que solver.ts
+    // (NaN → Jaky 1 − sinφ; material rígido → ν/(1 − ν)), así el C++ no depende de cómo se marque el rígido
+    const inicial = m.inicial ?? "gravedad", rig = m.RIGID ?? (m.MATNAMES ?? []).map((n) => /muro|hormig|concret|wall/i.test(n));
+    const K0 = m.MAT.map((M, i) => { const k = m.K0?.[i]; return k !== undefined && Number.isFinite(k) ? k : rig[i] ? M[1] / (1 - M[1]) : 1 - Math.sin(M[2] * Math.PI / 180); });
+    const pK = mod._geofem_alloc(Math.max(nmat, 1)); mod.HEAPF64.set(K0, pK >> 3); mod._geofem_set_inicial(this.h, inicial === "k0" ? 1 : inicial === "k0nulo" ? 2 : 0, pK, nmat); mod._geofem_free(pK);
+    const pF = mod._geofem_alloc(ndof), pU = mod._geofem_alloc(ndof), pA = mod._geofem_alloc_i(ne), pEm = mod._geofem_alloc_i(ne), pX = mod._geofem_alloc(Math.max(ndof, 3));
     const LOADS: Record<string, number[] | Float64Array> = { ...(m.loads || {}), Fs: m.Fs, Fa: m.Fa };
     const results: StageResult[] = [];
     m.stages.forEach((st, si) => {
       const F = new Float64Array(ndof);
       for (const nm of st.loads) { if (nm === "Fg") continue; const v = LOADS[nm]; if (!v) throw new Error(`carga desconocida ${nm}`); for (let d = 0; d < ndof; d++) F[d] += v[d]; }
       if (m.agua) { const ex = extraAguaEtapa(m, st.active ?? new Array(ne).fill(1)); for (let d = 0; d < ndof; d++) F[d] += ex[d]; }
-      mod.HEAPF64.set(F, pF >> 3); mod.HEAP32.set(st.active ?? new Array(ne).fill(1), pA >> 2);
       const ts = performance.now();
       this.log(""); this.log(`### ${st.name} ###`);
-      const conv = mod._geofem_run_staged(this.h, pA, pF, si === 0 ? 1 : 0, pU);
+      if (st.srm) {   // FS por SRM sobre la geometría de esta etapa: modelo normal con solo los activos (submodelo), en este mismo WASM
+        const s = subModeloSrm(m, si), w = GeoFemWasm.crearCon(mod, s.model, this.log);
+        const r = resultadoCompleto(w.run(s.model)[0], s, m, si); w.destroy(); mod.geoLog = this.log;
+        r.seconds = (performance.now() - ts) / 1000;
+        this.log(`  ${st.name.padEnd(22)} >>> FS=${f4(r.fs)}  (submodelo de la etapa)  [${r.seconds.toFixed(1)} s]`);
+        results.push(r); onStage?.(r, si); return;
+      }
+      mod.HEAPF64.set(F, pF >> 3); mod.HEAP32.set(st.active ?? new Array(ne).fill(1), pA >> 2);
+      if (st.emat) mod.HEAP32.set(st.emat, pEm >> 2);
+      const conv = mod._geofem_run_staged2(this.h, pA, pF, si === 0 ? 1 : 0, st.emat ? pEm : 0, pU);
+      let uIni: Float64Array | undefined, desequilibrio: StageResult["desequilibrio"];
+      if (si === 0 && mod._geofem_uini(this.h, pX)) uIni = Float64Array.from(mod.HEAPF64.subarray(pX >> 3, (pX >> 3) + ndof));
+      if (si === 0 && inicial !== "gravedad") { mod._geofem_deseq(this.h, pX); const H = mod.HEAPF64, o = pX >> 3; desequilibrio = { max: H[o], suma: H[o + 1], ...(H[o + 2] ? { nulo: true } : {}) }; }
       const sec = (performance.now() - ts) / 1000;
       const u = Float64Array.from(mod.HEAPF64.subarray(pU >> 3, (pU >> 3) + ndof));
       const ngp = mod._geofem_ngp(this.h), pS = mod._geofem_alloc(ngp * 4), pP = mod._geofem_alloc(ngp * 4), pE = mod._geofem_alloc(ngp * 4), pU1 = mod._geofem_alloc(ndof);
@@ -132,10 +195,10 @@ export class GeoFemWasm {
       const eps1 = Float64Array.from(mod.HEAPF64.subarray(pE >> 3, (pE >> 3) + ngp * 4));
       for (const p of [pS, pP, pE, pU1]) mod._geofem_free(p);
       this.log(`  ${st.name.padEnd(22)} >>> ${conv ? "equilibrio" : "NO CONVERGE"}  [${sec.toFixed(1)} s]`);
-      const res: StageResult = { name: st.name, fs: NaN, alcanzada: mod._geofem_alcanzada(this.h), geo5: st.geo5, u, uel: new Float64Array(ndof), steps: [], prog: "", seconds: sec, u1: u, sig1, epl1, eps1, ngp };
+      const res: StageResult = { name: st.name, fs: NaN, alcanzada: mod._geofem_alcanzada(this.h), ...(uIni ? { uIni } : {}), ...(desequilibrio ? { desequilibrio } : {}), geo5: st.geo5, u, uel: new Float64Array(ndof), steps: [], prog: "", seconds: sec, u1: u, sig1, epl1, eps1, ngp };
       results.push(res); onStage?.(res, si);
     });
-    for (const p of [pF, pU, pA]) mod._geofem_free(p);
+    for (const p of [pF, pU, pA, pEm, pX]) mod._geofem_free(p);
     return results;
   }
 

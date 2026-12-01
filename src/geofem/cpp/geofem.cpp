@@ -31,38 +31,47 @@ static std::string fmt(const char* f, ...) {
 }
 
 // ---------------- banda ----------------
+// PERFIL (1-dic-2026): la banda de RCM guarda muchos ceros. En la eliminación, la fila pivote k solo tiene no nulos hasta hi[k]
+// (su último no nulo, ya definitivo al pivotar) y las filas de L empiezan en lo[i]; restar l·0 o sumar 0·x no cambia ni un bit,
+// así que limitar los bucles al perfil da EXACTAMENTE los mismos números que la banda completa (Demo04 142/142, etapas, dinámico)
+// y factoriza/resuelve varias veces más rápido.
 struct Band {
-  int n = 0, b = 0, w = 0; vector<double> a;
-  void init(int n_, int b_) { n = n_; b = b_; w = 2 * b + 1; a.assign((size_t)n * w, 0.0); }
-  void clear() { std::fill(a.begin(), a.end(), 0.0); }
+  int n = 0, b = 0, w = 0; vector<double> a; vector<int> lo, hi;
+  void init(int n_, int b_) { n = n_; b = b_; w = 2 * b + 1; a.assign((size_t)n * w, 0.0); lo.clear(); hi.clear(); }
+  void clear() { std::fill(a.begin(), a.end(), 0.0); lo.clear(); hi.clear(); }
   inline void add(int i, int j, double v) { a[(size_t)i * w + (j - i + b)] += v; }
   bool factor() {
+    hi.assign(n, 0); lo.assign(n, 0);
     for (int k = 0; k < n; k++) {
       double pk = a[(size_t)k * w + b];
-      if (!(std::fabs(pk) > 1e-300) || !std::isfinite(pk)) return false;
+      if (!(std::fabs(pk) > 1e-300) || !std::isfinite(pk)) { lo.clear(); hi.clear(); return false; }
       int iEnd = std::min(n - 1, k + b);
       double* rowK = &a[(size_t)k * w + (b - k)];
+      int hk = k; for (int j = iEnd; j > k; j--) if (rowK[j] != 0.0) { hk = j; break; }
+      hi[k] = hk;
       for (int i = k + 1; i <= iEnd; i++) {
         double* rowI = &a[(size_t)i * w + (b - i)];
         double l = rowI[k] / pk;
         if (l == 0.0) continue;
         rowI[k] = l;
-        for (int j = k + 1; j <= iEnd; j++) rowI[j] -= l * rowK[j];
+        for (int j = k + 1; j <= hk; j++) rowI[j] -= l * rowK[j];
       }
     }
+    for (int i = 0; i < n; i++) { const double* rowI = &a[(size_t)i * w + (b - i)]; int j0 = std::max(0, i - b), li = i; for (int j = j0; j < i; j++) if (rowI[j] != 0.0) { li = j; break; } lo[i] = li; }
     return true;
   }
   void solve(const double* rhs, double* x) const {
+    const bool perfil = (int)lo.size() == n;
     for (int i = 0; i < n; i++) x[i] = rhs[i];
     for (int i = 0; i < n; i++) {
       const double* rowI = &a[(size_t)i * w + (b - i)];
-      int j0 = std::max(0, i - b); double s = x[i];
+      int j0 = perfil ? lo[i] : std::max(0, i - b); double s = x[i];
       for (int j = j0; j < i; j++) s -= rowI[j] * x[j];
       x[i] = s;
     }
     for (int i = n - 1; i >= 0; i--) {
       const double* rowI = &a[(size_t)i * w + (b - i)];
-      int j1 = std::min(n - 1, i + b); double s = x[i];
+      int j1 = perfil ? hi[i] : std::min(n - 1, i + b); double s = x[i];
       for (int j = i + 1; j <= j1; j++) s -= rowI[j] * x[j];
       x[i] = s / rowI[i];
     }
@@ -128,6 +137,16 @@ struct GeoFem {
   vector<double> depFase; vector<unsigned char> hasFase;   // tangente al acabar la fase anterior (modo GEO5, reintento del 1.er paso)
   bool modoG5 = false, soloFint = false; vector<double> lastRaw, u0ext, ALoadV; double lastEta = 1;
   bool soloTangente = false, tangIni = false, energiaPrev = false, porPaso = false;   // assembleInc: guardar solo la tangente del retorno (inicio de un peldaño continuado)   // pasadas de la búsqueda lineal (GEO5 max_ls_iterations): 1 por defecto, 3 en el modo GEO5 del muro   // fracción de la carga NUEVA de la etapa que llegó al equilibrio (GEO5: «Attained loading»)
+  // ESTADO INICIAL (= solver.ts): 0 carga por gravedad · 1 procedimiento K0 · 2 K0 + paso plástico nulo; K0 por material (NaN = Jaky)
+  int inicial = 0; vector<double> K0v; double deseqMax = 0, deseqSuma = 0; int deseqNulo = 0;
+  vector<double> uIni; bool hayUIni = false;   // u del PESO PROPIO de la fase inicial por gravedad (se muestra; no se acumula)
+  vector<int> EMAT0;   // materiales de la malla (los de `asignar`) antes de los cambios por etapa
+  /** CAMBIO DE MATERIAL de la etapa (= solver.ts ponerMateriales): el elemento conserva σ y ε_pl; la tangente plástica guardada se
+   *  olvida. Sin `emat`, los materiales de la malla. */
+  void ponerMateriales(const int* emat) {
+    if (EMAT0.empty()) EMAT0 = EMAT;
+    for (int e = 0; e < ne; e++) { int v = emat ? emat[e] : EMAT0[e]; if (EMAT[e] != v) { EMAT[e] = v; for (int q = 0; q < NG; q++) hasDep[(size_t)e * NG + q] = 0; } }
+  }
   vector<double> Flast;   // carga total en equilibrio al acabar la etapa anterior (para aplicar la nueva por incrementos)   // EPSacc: ε acumulada por punto de Gauss, SOLO mientras el elemento está activo
 
   void rcm(vector<int>& perm) {
@@ -649,8 +668,10 @@ struct GeoFem {
   /** Una etapa de CONSTRUCCIÓN (análisis de tensiones de GEO5, SRF = 1): activa `a` (1 por elemento), carga = peso de
    *  los elementos activos + `Fextra`, y Newton desde el estado de la etapa anterior. En la PRIMERA etapa el estado se
    *  pone a cero y, al acabar, los desplazamientos también (GEO5: «la etapa 1 es el estado inicial»). */
-  bool runStaged(const int* a, const double* Fextra, bool first, double* outU) {
+  bool runStaged(const int* a, const double* Fextra, bool first, double* outU, const int* emat = nullptr) {
     for (int e = 0; e < ne; e++) act[e] = a[e] ? 1 : 0;
+    ponerMateriales(emat);
+    hayUIni = false;
     std::fill(dormido.begin(), dormido.end(), 1);
     for (int e = 0; e < ne; e++) if (act[e]) for (int k = 0; k < 12; k++) dormido[edof[e * 12 + k]] = 0;
     if (first) prevAct.clear();
@@ -678,6 +699,7 @@ struct GeoFem {
     // equilibrio: muro de Manabí, etapa 6 en 11 iteraciones en vez de 192 (7 etapas: 28 s en vez de 168 s) y la
     // coronación a 16.387 mm (GEO5 tangente: 16.393; GeoFEM 16.38). La SRM sigue con la tangente de GEO5.
     gApex = modoG5 ? 0.0 : 0.1;
+    if (first && inicial != 0) return etapaK0(F, outU);
     for (; nsub <= 16; nsub *= 2) {
       if (nsub > 1) { SIG = sig0; EPL = epl0; DEP = dep0; hasDep = has0; std::fill(u.begin(), u.end(), 0.0); }
       c = true;
@@ -698,6 +720,23 @@ struct GeoFem {
       if (nsub < 16) LOG(fmt("    etapa: con %d incremento(s) no cierra; se reparte la carga en %d", nsub, nsub * 2));
     }
     if (nsub > 16) nsub = 16;
+    if (!c && !modoG5 && !prevAct.empty()) {
+      // EXCAVACIÓN GRADUAL (= solver.ts, 26-nov-2026; solo si lo anterior no cerró): se parte de las fuerzas internas de los que quedan
+      // (Σ Bᵀσ de arranque) y se va a la carga nueva en n pasos: F_k = F_int0 + (F − F_int0)·k/n (Brown & Booker 1985).
+      const vector<double> sA = SIG, eA = EPL, dA = DEP, uA = u, FkA = Fk; const vector<unsigned char> hA = hasDep; const double alcA = alcanzada;
+      vector<double> Fi0(ndof, 0.0); SIG = sig0; fintSig(Fi0.data());
+      for (int n = 4; n <= 64 && !c; n *= 2) {
+        SIG = sig0; EPL = epl0; DEP = dep0; hasDep = has0; std::fill(u.begin(), u.end(), 0.0); c = true;
+        for (int j = 1; j <= n && c; j++) {
+          for (int d = 0; d < ndof; d++) Fk[d] = Fi0[d] + (F[d] - Fi0[d]) * j / n;
+          int itj; c = nrstep(1.0, Fk.data(), j, du1, itj, true); it += itj;
+          if (c) { double m = 0; for (int d = 0; d < ndof; d++) m = std::max(m, std::fabs(du1[d])); if (!(m < 1.0)) c = false; }
+          if (c) for (int d = 0; d < ndof; d++) u[d] += du1[d];
+        }
+        if (c) { alcanzada = 1; nsub = n; LOG(fmt("    etapa: cierra liberando las fuerzas de la excavación en %d pasos", n)); }
+      }
+      if (!c) { SIG = sA; EPL = eA; DEP = dA; hasDep = hA; u = uA; Fk = FkA; alcanzada = alcA; }
+    }
     if (!c) {   // REINTENTO: toda la carga, con la tangente del ápice de GEO5 (nula)
       const vector<double> sa = SIG, ea = EPL, da = DEP; const vector<unsigned char> ha = hasDep; const double alc = alcanzada;
       SIG = sig0; EPL = epl0; DEP = dep0; hasDep = has0;
@@ -725,8 +764,61 @@ struct GeoFem {
     int na = 0; for (int e = 0; e < ne; e++) na += act[e];
     double sF = 0; for (int i = 0; i < nn; i++) sF += F[2 * i + 1];
     LOG(fmt("    ETAPA %s: %d de %d elementos activos, carga vertical %.3f kN, %s en %d iteraciones (%d incremento(s))%s", first ? "inicial" : "", na, ne, sF, c ? "CONVERGE" : "NO CONVERGE", it, nsub, c ? "" : fmt(" · carga alcanzada %.1f %%", 100 * alcanzada).c_str()));
+    if (first) { uIni = u; hayUIni = true; }
     std::memcpy(outU, Utot.data(), sizeof(double) * ndof);
     return c;
+  }
+
+  /** σ del PROCEDIMIENTO K0 (= solver.ts estadoK0): σv = ∫γ dz de la columna de elementos ACTIVOS encima del punto de Gauss
+   *  (suma por elemento de la cuerda vertical × su γ), σh = σzz = K0·σv, τ = 0 (compresión negativa). */
+  void estadoK0() {
+    vector<double> caja((size_t)ne * 3);
+    for (int e = 0; e < ne; e++) { int a = ELE[e * 6], b = ELE[e * 6 + 1], c = ELE[e * 6 + 2]; caja[3 * e] = std::min({X[a], X[b], X[c]}); caja[3 * e + 1] = std::max({X[a], X[b], X[c]}); caja[3 * e + 2] = std::max({Y[a], Y[b], Y[c]}); }
+    auto cuerda = [&](int e, double x, double& lo, double& hi) -> bool {
+      int a = ELE[e * 6], b = ELE[e * 6 + 1], c = ELE[e * 6 + 2]; lo = INFINITY; hi = -INFINITY;
+      const int pq[3][2] = {{a, b}, {b, c}, {c, a}};
+      for (auto& r : pq) { int p = r[0], q = r[1]; double x1 = X[p], x2 = X[q]; if ((x - x1) * (x - x2) > 0 || x1 == x2) continue; double y = Y[p] + (Y[q] - Y[p]) * (x - x1) / (x2 - x1); lo = std::min(lo, y); hi = std::max(hi, y); }
+      return hi > lo;
+    };
+    std::fill(SIG.begin(), SIG.end(), 0.0); std::fill(EPL.begin(), EPL.end(), 0.0); std::fill(hasDep.begin(), hasDep.end(), 0);
+    for (int e = 0; e < ne; e++) {
+      if (!act[e]) continue;
+      int mm = EMAT[e] - 1; const double* M = &MAT[mm * 6];
+      double k0 = mm < (int)K0v.size() ? K0v[mm] : NAN;
+      if (!std::isfinite(k0)) k0 = (mm < (int)rigid.size() && rigid[mm]) ? M[1] / (1 - M[1]) : 1 - std::sin(M[2] * M_PI / 180);
+      for (int q = 0; q < NG; q++) {
+        double N[6], d1[6], d2[6]; t6(GP[q][0], GP[q][1], N, d1, d2); double x = 0, y = 0;
+        for (int k = 0; k < 6; k++) { x += N[k] * X[ELE[e * 6 + k]]; y += N[k] * Y[ELE[e * 6 + k]]; }
+        double sv = 0;
+        for (int f = 0; f < ne; f++) {
+          if (!act[f] || x < caja[3 * f] - 1e-12 || x > caja[3 * f + 1] + 1e-12 || caja[3 * f + 2] <= y) continue;
+          double lo, hi; if (!cuerda(f, x, lo, hi)) continue; double L = hi - std::max(lo, y); if (L > 0) sv += L * MAT[(EMAT[f] - 1) * 6 + 4];
+        }
+        double* s = &SIG[((size_t)e * NG + q) * 4]; s[0] = -k0 * sv; s[1] = -sv; s[2] = -k0 * sv; s[3] = 0;
+      }
+    }
+  }
+  /** primera etapa con estado K0 (+ paso plástico nulo si inicial = 2): sin Newton de carga; u = 0 (= solver.ts etapaK0) */
+  bool etapaK0(const vector<double>& F, double* outU) {
+    estadoK0();
+    vector<double> Fi(ndof, 0.0); fintSig(Fi.data());
+    double mx = 0, sm = 0; for (int k = 0; k < nfree; k++) { int d = free_[k]; if (dormido[d]) continue; double r = F[d] - Fi[d]; mx = std::max(mx, std::fabs(r)); sm += std::fabs(r); }
+    deseqMax = mx; deseqSuma = sm; deseqNulo = 0;
+    LOG(fmt("    ESTADO INICIAL K0 (procedimiento K0, sin cálculo): fuerzas desequilibradas máx %.3f kN · Σ|R| %.3f kN%s", mx, sm, mx > 1e-3 ? " (superficie inclinada o capas no horizontales: el estado K0 NO está en equilibrio)" : " (en equilibrio)"));
+    bool conv = true; int it = 0;
+    if (inicial == 2) {
+      vector<double> du; int n; bool c = nrstep(1.0, F.data(), 1, du, n, true); conv = c; it = n;
+      vector<double> F2(ndof, 0.0); fintSig(F2.data()); double m2 = 0; for (int k = 0; k < nfree; k++) { int d = free_[k]; if (!dormido[d]) m2 = std::max(m2, std::fabs(F[d] - F2[d])); }
+      deseqNulo = 1;
+      LOG(fmt("    paso plástico nulo: %s en %d iteraciones · desequilibrio que queda %.2e kN (los desplazamientos del paso se ponen a 0)", c ? "CONVERGE" : "NO CONVERGE", n, m2));
+    }
+    gApex = 0.0;
+    Flast = F; alcanzada = conv ? 1 : 0; prevAct = act;
+    int na = 0; for (int e = 0; e < ne; e++) na += act[e];
+    LOG(fmt("    ETAPA inicial: %d de %d elementos activos · estado %s%s", na, ne, inicial == 1 ? "K0" : "K0 + paso nulo", it ? fmt(" (%d it)", it).c_str() : ""));
+    SIG1 = SIG; EPL1 = EPL; U1 = Utot; EPS1 = EPSacc;
+    std::memcpy(outU, Utot.data(), sizeof(double) * ndof);
+    return conv;
   }
 
   /** El estado INICIAL de la SRM (SRF = 1) con la carga TOTAL; si Newton no cierra de una vez, desde cero en 2, 4, 8, 16
@@ -1027,6 +1119,198 @@ struct GeoFem {
   }
 };
 
+
+// ==================== DINÁMICO LINEAL (= solver.ts massMatrix / modes / dynamic y dyn/dinamico.ts correrDinamico) ====================
+// Port línea a línea del motor TS (validado contra Abaqus/Standard a 4 decimales en la columna de suelo y el muro de Manabí): mismo
+// orden de sumas, misma banda, mismo Jacobi del subespacio y la misma semilla de los vectores de arranque → mismos números que TS.
+static void bandMul(const Band& M, const double* x, double* y) {
+  for (int i = 0; i < M.n; i++) {
+    const double* rowI = &M.a[(size_t)i * M.w + (M.b - i)];
+    int j0 = std::max(0, i - M.b), j1 = std::min(M.n - 1, i + M.b); double s = 0;
+    for (int j = j0; j <= j1; j++) s += rowI[j] * x[j];
+    y[i] = s;
+  }
+}
+/** Math.hypot de V8 (dos argumentos): normaliza por el mayor y suma con Kahan; da el mismo bit que el navegador */
+static double hypotV8(double x, double y) {
+  double a = std::fabs(x), b = std::fabs(y);
+  if (std::isnan(x) || std::isnan(y)) return (a == INFINITY || b == INFINITY) ? INFINITY : NAN;
+  double mx = 0; if (a > mx) mx = a; if (b > mx) mx = b;
+  if (mx == INFINITY) return INFINITY; if (mx == 0) return 0;
+  double sum = 0, comp = 0;
+  for (double v : {a, b}) { double n = v / mx, summand = n * n - comp, pre = sum + summand; comp = (pre - sum) - summand; sum = pre; }
+  return std::sqrt(sum) * mx;
+}
+/** A·z = λ·B·z pequeño (= genEigSym de solver.ts): Cholesky de B y Jacobi cíclico sobre L⁻¹AL⁻ᵀ; λ ascendentes, Q por filas */
+static void genEigSym(const vector<double>& A, const vector<double>& Bm, int q, vector<double>& ev, vector<double>& Q) {
+  vector<double> L((size_t)q * q, 0.0);
+  for (int j = 0; j < q; j++) {
+    double s = Bm[j * q + j]; for (int k = 0; k < j; k++) s -= L[j * q + k] * L[j * q + k];
+    L[j * q + j] = std::sqrt(s);
+    for (int i = j + 1; i < q; i++) { double t = Bm[i * q + j]; for (int k = 0; k < j; k++) t -= L[i * q + k] * L[j * q + k]; L[i * q + j] = t / L[j * q + j]; }
+  }
+  vector<double> Li((size_t)q * q, 0.0);
+  for (int j = 0; j < q; j++) { Li[j * q + j] = 1 / L[j * q + j]; for (int i = j + 1; i < q; i++) { double s = 0; for (int k = j; k < i; k++) s -= L[i * q + k] * Li[k * q + j]; Li[i * q + j] = s / L[i * q + i]; } }
+  vector<double> T((size_t)q * q, 0.0), S((size_t)q * q, 0.0), V((size_t)q * q, 0.0);
+  for (int i = 0; i < q; i++) for (int j = 0; j < q; j++) { double s = 0; for (int k = 0; k < q; k++) s += Li[i * q + k] * A[k * q + j]; T[i * q + j] = s; }
+  for (int i = 0; i < q; i++) for (int j = 0; j < q; j++) { double s = 0; for (int k = 0; k < q; k++) s += T[i * q + k] * Li[j * q + k]; S[i * q + j] = s; }
+  for (int i = 0; i < q; i++) V[i * q + i] = 1;
+  for (int sweep = 0; sweep < 100; sweep++) {
+    double off = 0, dia = 0;
+    for (int i = 0; i < q; i++) for (int j = 0; j < q; j++) { double v = S[i * q + j]; if (i != j) off += v * v; else dia += v * v; }
+    if (off <= 1e-30 * dia) break;
+    for (int p = 0; p < q - 1; p++) for (int r = p + 1; r < q; r++) {
+      double apr = S[p * q + r]; if (std::fabs(apr) < 1e-300) continue;
+      double th = (S[r * q + r] - S[p * q + p]) / (2 * apr);
+      double sg = (th == 0 || std::isnan(th)) ? 1.0 : (th > 0 ? 1.0 : -1.0);   // Math.sign(th || 1)
+      double t = sg / (std::fabs(th) + std::sqrt(th * th + 1)), cs = 1 / std::sqrt(t * t + 1), sn = t * cs;
+      for (int k = 0; k < q; k++) { double skp = S[k * q + p], skr = S[k * q + r]; S[k * q + p] = cs * skp - sn * skr; S[k * q + r] = sn * skp + cs * skr; }
+      for (int k = 0; k < q; k++) { double spk = S[p * q + k], srk = S[r * q + k]; S[p * q + k] = cs * spk - sn * srk; S[r * q + k] = sn * spk + cs * srk; }
+      for (int k = 0; k < q; k++) { double vkp = V[k * q + p], vkr = V[k * q + r]; V[k * q + p] = cs * vkp - sn * vkr; V[k * q + r] = sn * vkp + cs * vkr; }
+    }
+  }
+  vector<int> idx(q); for (int i = 0; i < q; i++) idx[i] = i;
+  std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return S[a * q + a] - S[b * q + b] < 0; });
+  ev.assign(q, 0.0); Q.assign((size_t)q * q, 0.0);
+  for (int jj = 0; jj < q; jj++) {
+    int j = idx[jj]; ev[jj] = S[j * q + j];
+    for (int i = 0; i < q; i++) { double s = 0; for (int k = 0; k < q; k++) s += Li[k * q + i] * V[k * q + j]; Q[i * q + jj] = s; }
+  }
+}
+static double vdotn(const vector<double>& a, const vector<double>& b) { double s = 0; for (size_t i = 0; i < a.size(); i++) s += a[i] * b[i]; return s; }
+
+/** Matriz de banda en CSR con SOLO los no nulos, en orden de columna creciente: el producto da el mismo bit que bandMul (sumar
+ *  0·x no cambia una suma) y lee ~10 veces menos memoria (la banda de RCM guarda muchos ceros). */
+struct Csr {
+  vector<int> ptr, col; vector<double> val;
+  void from(const Band& M) {
+    ptr.assign(M.n + 1, 0); col.clear(); val.clear();
+    for (int i = 0; i < M.n; i++) {
+      const double* rowI = &M.a[(size_t)i * M.w + (M.b - i)];
+      int j0 = std::max(0, i - M.b), j1 = std::min(M.n - 1, i + M.b);
+      for (int j = j0; j <= j1; j++) if (rowI[j] != 0.0) { col.push_back(j); val.push_back(rowI[j]); }
+      ptr[i + 1] = (int)col.size();
+    }
+  }
+  void mul(const double* x, double* y) const {
+    for (int i = 0; i < (int)ptr.size() - 1; i++) { double s = 0; for (int k = ptr[i]; k < ptr[i + 1]; k++) s += val[k] * x[col[k]]; y[i] = s; }
+  }
+};
+/** Sustitución con la LU de banda saltando los ceros EXACTOS de cada fila (perfil): mismo bit que Band::solve */
+struct Sky {
+  const Band* B = nullptr; vector<int> lo, hi;
+  void from(const Band& K) {
+    B = &K; lo.assign(K.n, 0); hi.assign(K.n, 0);
+    for (int i = 0; i < K.n; i++) {
+      const double* rowI = &K.a[(size_t)i * K.w + (K.b - i)];
+      int j0 = std::max(0, i - K.b), j1 = std::min(K.n - 1, i + K.b), a = i, b = i;
+      for (int j = j0; j < i; j++) if (rowI[j] != 0.0) { a = j; break; }
+      for (int j = j1; j > i; j--) if (rowI[j] != 0.0) { b = j; break; }
+      lo[i] = a; hi[i] = b;
+    }
+  }
+  void solve(const double* rhs, double* x) const {
+    const Band& K = *B; int n = K.n;
+    for (int i = 0; i < n; i++) x[i] = rhs[i];
+    for (int i = 0; i < n; i++) { const double* rowI = &K.a[(size_t)i * K.w + (K.b - i)]; double s = x[i]; for (int j = lo[i]; j < i; j++) s -= rowI[j] * x[j]; x[i] = s; }
+    for (int i = n - 1; i >= 0; i--) { const double* rowI = &K.a[(size_t)i * K.w + (K.b - i)]; double s = x[i]; for (int j = i + 1; j <= hi[i]; j++) s -= rowI[j] * x[j]; x[i] = s / rowI[i]; }
+  }
+};
+struct DynLin {
+  Csr Ms, Cs, Ks; Sky Kefs;
+  GeoFem* g; Band M, K, C, Kef; vector<double> m1x, m1y, r, u, v, a, R, w1, w2, u1, ag, uf, vf, Fw;
+  double massTotal = 0, alpha, beta, gamma, dt, b1, b2, b3, b4, b5, b6, Fprev = 0, bRay = 0, signo = 1, peso = 0; bool hasC = false;
+  int nst = 0, s = 0, cada = 1; vector<int> watch, empE, empN;
+  vector<double> hist;          // por paso: (ux, ax) de cada nudo vigilado
+  vector<double> Ed; vector<float> env, snaps; vector<double> snapT;
+
+  void massMatrix(double gg) {
+    M.init(g->nfree, g->band); m1x.assign(g->nfree, 0.0); m1y.assign(g->nfree, 0.0); massTotal = 0;
+    double NS[7][6]; for (int q = 0; q < NG; q++) { double d1[6], d2[6]; t6(GP[q][0], GP[q][1], NS[q], d1, d2); }
+    double Me[36];
+    for (int e = 0; e < g->ne; e++) {
+      double rho = g->MAT[(g->EMAT[e] - 1) * 6 + 4] / gg; std::memset(Me, 0, sizeof Me);
+      for (int q = 0; q < NG; q++) { const double* N = NS[q]; double w = rho * g->dJw[(size_t)e * NG + q]; massTotal += w; for (int a = 0; a < 6; a++) for (int b = 0; b < 6; b++) Me[a * 6 + b] += N[a] * N[b] * w; }
+      const int* nd = &g->ELE[e * 6];
+      for (int a = 0; a < 6; a++) {
+        double row = 0; for (int b = 0; b < 6; b++) row += Me[a * 6 + b];
+        for (int c = 0; c < 2; c++) {
+          int ia = g->map_[2 * nd[a] + c]; if (ia < 0) continue;
+          if (c == 0) m1x[ia] += row; else m1y[ia] += row;
+          for (int b = 0; b < 6; b++) { int ib = g->map_[2 * nd[b] + c]; if (ib >= 0) M.add(ia, ib, Me[a * 6 + b]); }
+        }
+      }
+    }
+  }
+  /** fuerzas nodales internas ∫Bᵀσ de `elems` con σ = De·B·u (= elasticNodalForces) */
+  void nodalForces(const double* uu, vector<double>& F) {
+    F.assign(g->ndof, 0.0); double deps[4], sg[4];
+    for (int e : empE) {
+      const double* De = &g->D4[(size_t)g->EMAT[e] * 16];
+      for (int q = 0; q < NG; q++) {
+        size_t kk = (size_t)e * NG + q; const double* B = &g->Bc[kk * 36]; double e0 = 0, e1 = 0, e2 = 0;
+        for (int c = 0; c < 12; c++) { double vv = uu[g->edof[e * 12 + c]]; e0 += B[c] * vv; e1 += B[12 + c] * vv; e2 += B[24 + c] * vv; }
+        deps[0] = e0; deps[1] = e1; deps[2] = 0; deps[3] = e2;
+        for (int i = 0; i < 4; i++) { double ss = 0; for (int j = 0; j < 4; j++) ss += De[i * 4 + j] * deps[j]; sg[i] = ss; }
+        double w = g->dJw[kk];
+        for (int c = 0; c < 12; c++) F[g->edof[e * 12 + c]] += (B[c] * sg[0] + B[12 + c] * sg[1] + B[24 + c] * sg[3]) * w;
+      }
+    }
+  }
+  double emp(const double* uu) { nodalForces(uu, Fw); double h = 0; for (int n : empN) h += Fw[2 * n]; return signo * h; }
+  void scatter(const vector<double>& x, vector<double>& out) { for (int d = 0; d < g->ndof; d++) { int k = g->map_[d]; out[d] = k >= 0 ? x[k] : 0; } }
+  void rec(int st) {
+    size_t nw = watch.size();
+    for (size_t j = 0; j < nw; j++) { int kx = g->map_[2 * watch[j]]; hist[((size_t)st * nw + j) * 2] = kx >= 0 ? u[kx] : 0; hist[((size_t)st * nw + j) * 2 + 1] = kx >= 0 ? a[kx] : 0; }
+    scatter(u, uf); scatter(v, vf);
+    if (!empE.empty()) { for (int i = 0; i < g->ndof; i++) w2[i] = uf[i] + bRay * vf[i]; Ed[st] = emp(w2.data()); }
+    for (int i = 0; i < g->nn; i++) { double q = hypotV8(uf[2 * i], uf[2 * i + 1]); if (q > (double)env[i]) env[i] = (float)q; }
+    if (st % cada == 0 || st == nst) { snapT.push_back(st * dt); for (int d = 0; d < g->ndof; d++) snaps.push_back((float)uf[d]); }
+  }
+  bool init(const double* par, const double* agArr, int nst_) {
+    alpha = par[0]; dt = par[1]; double ra = par[2], rb = par[3], gg = par[4]; bRay = par[5]; signo = par[6]; cada = (int)par[7]; int dirY = (int)par[8];
+    beta = alpha != 0 ? (1 - alpha) * (1 - alpha) / 4 : 0.25; gamma = alpha != 0 ? (1 - 2 * alpha) / 2 : 0.5;
+    const double c = 0.5;
+    b1 = 1 / beta / dt / dt; b2 = 1 / beta / dt; b3 = (1 - 2 * beta) * c / beta; b4 = gamma / beta / dt; b5 = gamma / beta - 1; b6 = (gamma - 2 * beta) * c / beta * dt;
+    int n = g->nfree; nst = nst_; ag.assign(agArr, agArr + nst + 1);
+    massMatrix(gg); r = dirY ? m1y : m1x;
+    K.init(n, g->band); g->assembleK(K, true);
+    hasC = ra != 0 || rb != 0; C.init(n, g->band);
+    if (hasC) for (size_t k = 0; k < C.a.size(); k++) C.a[k] = ra * M.a[k] + rb * K.a[k];
+    Kef.init(n, g->band);
+    for (size_t k = 0; k < Kef.a.size(); k++) Kef.a[k] = b1 * M.a[k] + (1 + alpha) * (b4 * C.a[k] + K.a[k]);
+    if (!Kef.factor()) return false;
+    Ms.from(M); if (hasC) Cs.from(C); if (alpha != 0) Ks.from(K); Kefs.from(Kef);
+    u.assign(n, 0.0); v.assign(n, 0.0); a.assign(n, 0.0); R.assign(n, 0.0); w1.assign(n, 0.0); u1.assign(n, 0.0);
+    w2.assign(std::max(n, g->ndof), 0.0); uf.assign(g->ndof, 0.0); vf.assign(g->ndof, 0.0);
+    double ag0 = ag[0];
+    if (ag0 != 0) { Band Mf = M; Mf.factor(); for (int k = 0; k < n; k++) w1[k] = -r[k] * ag0; Mf.solve(w1.data(), a.data()); }
+    hist.assign((size_t)(nst + 1) * watch.size() * 2, 0.0); Ed.assign(nst + 1, 0.0); env.assign(g->nn, 0.0f); snaps.clear(); snapT.clear();
+    // peso del relleno sobre el trasdós (estático elástico con la gravedad Fg2): referencia del empuje dinámico
+    if (!empE.empty()) { vector<double> rhs(n), x(n), full(g->ndof); for (int k = 0; k < n; k++) rhs[k] = g->Fg2[g->free_[k]]; g->Kel.solve(rhs.data(), x.data()); scatter(x, full); peso = emp(full.data()); }
+    s = 0; Fprev = ag0; rec(0);
+    LOG(fmt("DINÁMICO lineal (WASM): Newmark β=%g γ=%g α=%g, Δt=%g s, %d pasos", beta, gamma, alpha, dt, nst));
+    return true;
+  }
+  int steps(int kmax) {
+    int n = g->nfree;
+    for (int k = 0; k < kmax && s < nst; k++) {
+      s++; double agN = ag[s];
+      for (int i = 0; i < n; i++) w1[i] = b1 * u[i] + b2 * v[i] + b3 * a[i];
+      Ms.mul(w1.data(), R.data());
+      for (int i = 0; i < n; i++) R[i] += -r[i] * ((1 + alpha) * agN - alpha * Fprev);
+      if (hasC) { for (int i = 0; i < n; i++) w1[i] = (1 + alpha) * (b4 * u[i] + b5 * v[i] + b6 * a[i]) + alpha * v[i]; Cs.mul(w1.data(), w2.data()); for (int i = 0; i < n; i++) R[i] += w2[i]; }
+      if (alpha != 0) { Ks.mul(u.data(), w2.data()); for (int i = 0; i < n; i++) R[i] += alpha * w2[i]; }
+      Kefs.solve(R.data(), u1.data());
+      for (int i = 0; i < n; i++) { double a1 = b1 * (u1[i] - u[i]) - b2 * v[i] - b3 * a[i]; v[i] += dt * ((1 - gamma) * a[i] + gamma * a1); a[i] = a1; }
+      u = u1; Fprev = agN;
+      rec(s);
+    }
+    return s;
+  }
+};
+static vector<DynLin*> dyns;
+
 static vector<GeoFem*> handles;
 
 extern "C" {
@@ -1074,11 +1358,67 @@ double geofem_run_stage(int h, const double* F, double* outU, double* outUel, do
 }
 EMSCRIPTEN_KEEPALIVE int geofem_run_staged(int h, const int* act, const double* F, int first, double* outU) { return handles[h]->runStaged(act, F, first != 0, outU) ? 1 : 0; }
 EMSCRIPTEN_KEEPALIVE double geofem_alcanzada(int h) { return handles[h]->alcanzada; }
+// etapas con cambio de material (emat: material de cada elemento en la etapa; 0 = los de la malla)
+EMSCRIPTEN_KEEPALIVE int geofem_run_staged2(int h, const int* act, const double* F, int first, const int* emat, double* outU) { return handles[h]->runStaged(act, F, first != 0, outU, emat) ? 1 : 0; }
+// estado inicial: modo 0 gravedad · 1 K0 · 2 K0 + paso nulo; K0 por material (NaN = Jaky / ν/(1−ν) en el rígido)
+EMSCRIPTEN_KEEPALIVE void geofem_set_inicial(int h, int modo, const double* K0, int n) { GeoFem* g = handles[h]; g->inicial = modo; g->K0v.assign(K0, K0 + n); }
+// u del peso propio de la fase inicial por gravedad (1 si lo hay) y desequilibrio del estado K0 (máx, Σ, paso nulo)
+EMSCRIPTEN_KEEPALIVE int geofem_uini(int h, double* out) { GeoFem* g = handles[h]; if (!g->hayUIni) return 0; std::memcpy(out, g->uIni.data(), sizeof(double) * g->ndof); return 1; }
+EMSCRIPTEN_KEEPALIVE void geofem_deseq(int h, double* out) { GeoFem* g = handles[h]; out[0] = g->deseqMax; out[1] = g->deseqSuma; out[2] = g->deseqNulo; }
 // dinámico no lineal (MC de GEO5): ver GeoFem::dynamicNL
 EMSCRIPTEN_KEEPALIVE int geofem_dynamic_nl(int h, const double* par, const double* edyn, const double* rho, const double* rayMat, const double* times, const double* acc, int nst,
                                              const double* sig0, const int* watchDof, int nwatch, double* outHist, double* outU, int* outIters, double* outEtaMin) {
   return handles[h]->dynamicNL(par, edyn, rho, rayMat, times, acc, nst, sig0, watchDof, nwatch, outHist, outU, outIters, outEtaMin) ? 1 : 0;
 }
+
+// ---- dinámico LINEAL: modos (subespacio) y Newmark/HHT por tandas (la interfaz muestra el avance y puede cancelar entre tandas) ----
+/** primeros `nm` modos de K·φ = ω²·M·φ (= GeoFem.modes): outF[nm], outMef[nm] (masa efectiva en x), out[0] = masa total; devuelve iteraciones */
+EMSCRIPTEN_KEEPALIVE int geofem_modes(int h, int nm, double gg, double tol, int maxit, double* outF, double* outMef, double* out) {
+  GeoFem* g = handles[h]; DynLin D; D.g = g; D.massMatrix(gg);
+  int n = g->nfree, p = std::min(nm, n), q = std::min(n, std::max(2 * p, p + 8));
+  vector<vector<double>> X; X.push_back(D.m1x); X.push_back(D.m1y);
+  double seed = 12345; auto rnd = [&]() { seed = std::fmod(seed * 1103515245.0 + 12345.0, 2147483648.0); return seed / 2147483648.0 - 0.5; };
+  while ((int)X.size() < q) { vector<double> x(n); for (int k = 0; k < n; k++) x[k] = rnd(); X.push_back(x); }
+  vector<double> lam(q, 0.0); int it;
+  vector<vector<double>> Y(q, vector<double>(n)), Z(q, vector<double>(n)), MZ(q, vector<double>(n));
+  vector<double> Kq((size_t)q * q), Mq((size_t)q * q), ev, Q;
+  Csr Mc; Mc.from(D.M); Sky Ks; Ks.from(g->Kel);
+  for (it = 1; it <= maxit; it++) {
+    for (int j = 0; j < q; j++) { Mc.mul(X[j].data(), Y[j].data()); Ks.solve(Y[j].data(), Z[j].data()); }
+    for (int j = 0; j < q; j++) Mc.mul(Z[j].data(), MZ[j].data());
+    for (int i = 0; i < q; i++) for (int j = 0; j < q; j++) { Kq[i * q + j] = vdotn(Z[i], Y[j]); Mq[i * q + j] = vdotn(Z[i], MZ[j]); }
+    for (int i = 0; i < q; i++) for (int j = 0; j < i; j++) { double a = (Kq[i * q + j] + Kq[j * q + i]) / 2; Kq[i * q + j] = Kq[j * q + i] = a; }
+    genEigSym(Kq, Mq, q, ev, Q);
+    for (int j = 0; j < q; j++) { vector<double> x(n, 0.0); for (int i = 0; i < q; i++) { double c = Q[i * q + j]; for (int k = 0; k < n; k++) x[k] += c * Z[i][k]; } X[j] = x; }
+    double err = 0; for (int j = 0; j < p; j++) err = std::max(err, std::fabs(ev[j] - lam[j]) / std::fabs(ev[j]));
+    lam = ev;
+    if (err < tol) break;
+  }
+  vector<double> t(n);
+  for (int j = 0; j < p; j++) {
+    bandMul(D.M, X[j].data(), t.data()); double gm = vdotn(X[j], t), sc = 1 / std::sqrt(gm);
+    for (int k = 0; k < n; k++) X[j][k] *= sc;
+    outF[j] = std::sqrt(lam[j]) / (2 * M_PI); double dm = vdotn(X[j], D.m1x); outMef[j] = dm * dm;
+  }
+  out[0] = D.massTotal;
+  LOG(fmt("MODOS (WASM, subespacio, %d vectores, %d iteraciones): f1=%.6f Hz | masa total %.6f t", q, it, outF[0], D.massTotal));
+  return it;
+}
+/** par = [α, Δt, a_Rayleigh, b_Rayleigh, g, b del empuje (u + b·v), signo del empuje, cada (instantes guardados), dir y]; ag[nst+1] */
+EMSCRIPTEN_KEEPALIVE int geofem_dyn_init(int h, const double* par, const double* ag, int nst, const int* watch, int nw, const int* empE, int ne_, const int* empN, int nn_) {
+  DynLin* D = new DynLin(); D->g = handles[h]; D->watch.assign(watch, watch + nw); D->empE.assign(empE, empE + ne_); D->empN.assign(empN, empN + nn_);
+  if (!D->init(par, ag, nst)) { delete D; return -1; }
+  dyns.push_back(D); return (int)dyns.size() - 1;
+}
+EMSCRIPTEN_KEEPALIVE int geofem_dyn_steps(int d, int k) { return dyns[d]->steps(k); }
+EMSCRIPTEN_KEEPALIVE double* geofem_dyn_hist(int d) { return dyns[d]->hist.data(); }
+EMSCRIPTEN_KEEPALIVE double* geofem_dyn_ed(int d) { return dyns[d]->Ed.data(); }
+EMSCRIPTEN_KEEPALIVE float* geofem_dyn_env(int d) { return dyns[d]->env.data(); }
+EMSCRIPTEN_KEEPALIVE float* geofem_dyn_snaps(int d) { return dyns[d]->snaps.data(); }
+EMSCRIPTEN_KEEPALIVE double* geofem_dyn_snapt(int d) { return dyns[d]->snapT.data(); }
+EMSCRIPTEN_KEEPALIVE int geofem_dyn_nsnap(int d) { return (int)dyns[d]->snapT.size(); }
+EMSCRIPTEN_KEEPALIVE double geofem_dyn_peso(int d) { return dyns[d]->peso; }
+EMSCRIPTEN_KEEPALIVE void geofem_dyn_free(int d) { delete dyns[d]; dyns[d] = nullptr; }
 EMSCRIPTEN_KEEPALIVE void geofem_destroy(int h) { delete handles[h]; handles[h] = nullptr; }
 EMSCRIPTEN_KEEPALIVE double* geofem_alloc(int n) { return (double*)malloc(sizeof(double) * n); }
 EMSCRIPTEN_KEEPALIVE int* geofem_alloc_i(int n) { return (int*)malloc(sizeof(int) * n); }

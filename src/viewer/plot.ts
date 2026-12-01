@@ -22,6 +22,9 @@ export type PlotOptions = {
   /** campo CALCULADO pero uniforme (p. ej. desplazamientos de la fase inicial, que GEO5 pone a 0): en vez de dejar solo la malla,
    *  se pinta el valor en toda la región activa, la leyenda lleva ese único valor y este rótulo explica por qué */
   planoNota?: string;
+  /** COLORES FIJOS: rango [vmin, vmax] de la barra que fijó el primer cálculo (los siguientes lo reutilizan: doble carga = colores más
+   *  intensos con la MISMA leyenda; lo que sale del rango se pinta con el color del extremo). Sin él, min..max del campo. */
+  rango?: [number, number];
   puntos?: number[];
   marcas?: { x: number; z: number; t: string }[];   // puntos de comparación del método analítico (P1, P2, …)            // PUNTOS PLÁSTICOS (x, z, x, z, …): marcadores sobre el mapa   // numerar nudos (esquinas) y/o elementos (menú Malla); con muchos se omite     // material de cada elemento EN ESA ETAPA (`etapa … asigna=`: el muro nace de hormigón en su etapa)
 };
@@ -103,7 +106,7 @@ export class SlopePlot {
   /** Sliders: materiales y cargas nuevas sin rehacer las aristas (misma malla). */
   setModel(m: PlotModel): void { this.m = m; }
 
-  draw(o: PlotOptions): { lv: number[]; vmin: number; vmax: number } {
+  draw(o: PlotOptions): { lv: number[]; vmin: number; vmax: number; real?: [number, number] } {
     const { X, Y, MAT, Fs, Fa } = this.m, EMAT = o.emat ?? this.m.EMAT;
     const ELE = o.active ? this.m.ELE.filter((_, e) => o.active![e]) : this.m.ELE;
     const ctx = this.ctx, W = this.canvas.width, H = this.canvas.height;
@@ -116,6 +119,8 @@ export class SlopePlot {
     this.m.ELE.forEach((el, e) => { if ((o.active && !o.active[e]) || esRig(e)) return; for (let k = 0; k < 3; k++) { const v = o.vals[el[k]]; if (v < vmin) vmin = v; if (v > vmax) vmax = v; } });
     if (!(vmax >= vmin)) for (const el of ELE) for (let k = 0; k < 3; k++) { const v = o.vals[el[k]]; if (v < vmin) vmin = v; if (v > vmax) vmax = v; }
     const flat = !(vmax - vmin > 1e-9);                 // sin campo (vista inicial): solo geometría
+    const real: [number, number] = [vmin, vmax];
+    if (o.rango && !flat && o.rango[1] - o.rango[0] > 1e-9) { vmin = o.rango[0]; vmax = o.rango[1]; }
     const lv = flat ? [0, 1] : geo5Levels(vmin, vmax), cmap = geo5Cmap(lv.length - 1);
     const grid = gridField(X, Y, ELE, o.vals);
     // marco: ejes con aspecto 1:1
@@ -330,7 +335,7 @@ export class SlopePlot {
       ctx.fillStyle = this.dark ? "rgba(20,17,10,0.9)" : "rgba(255,255,255,0.92)"; ctx.fillRect(cx - wb / 2, cy - hb / 2, wb, hb); ctx.strokeRect(cx - wb / 2, cy - hb / 2, wb, hb);
       ctx.fillStyle = FG; ctx.textAlign = "center"; lines.forEach((l, i) => ctx.fillText(l, cx, cy - hb / 2 + (12 + i * 16) * k));
     }
-    if (flat) return { lv, vmin, vmax };
+    if (flat) return { lv, vmin, vmax, real };
     const bx = x0 + pw + 22 * k, by = y0, bh = ph, bw = 18 * k, nb = lv.length - 1;
     for (let b = 0; b < nb; b++) {
       const t0 = (lv[b] - lv[0]) / (lv[nb] - lv[0]), t1 = (lv[b + 1] - lv[0]) / (lv[nb] - lv[0]);
@@ -350,6 +355,10 @@ export class SlopePlot {
       ctx.fillText(lv[b].toFixed(dec), bx + bw + 5 * k, y); lastY = y;
     }
     ctx.save(); ctx.translate(bx + bw + (34 + 6 * dec) * k, by + bh / 2); ctx.rotate(-Math.PI / 2); ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.font = `${11 * k}px Segoe UI, Arial`; ctx.fillText(`${FIELD_LABEL[o.field]} [${FIELD_UNIT[o.field]}]`, 0, 0); ctx.restore();
-    return { lv, vmin, vmax };
+    // colores fijos: lo que se sale de la escala se pinta con el color del extremo y aquí se dice cuánto vale de verdad
+    if (o.rango) { ctx.textAlign = "left"; ctx.font = `bold ${10 * k}px Segoe UI, Arial`; ctx.fillStyle = "#c0392b";
+      if (real[0] < lv[0] - 1e-9) { ctx.textBaseline = "bottom"; ctx.fillText(`▲ ${real[0].toFixed(dec)}`, bx, by - 3 * k); }
+      if (real[1] > lv[nb] + 1e-9) { ctx.textBaseline = "top"; ctx.fillText(`▼ ${real[1].toFixed(dec)}`, bx, by + bh + 3 * k); } }
+    return { lv, vmin, vmax, real };
   }
 }

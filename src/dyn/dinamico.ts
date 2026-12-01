@@ -5,7 +5,8 @@
 //   - contorno: base fija (u = v = 0) y lados con v = 0 y u libre (como la validación del muro);
 //   - E dinámico por material: si el suelo tiene Vs, E = 2(1+ν)·(γ/g)·Vs²; si no, el E del modelo;
 //   - el sismo entra por la base en x: F = −M·1·a_g(t); u, v, a son RELATIVOS a la base.
-import { GeoFem, GeoModel, rayleighCoef } from "../geofem/solver";
+import { GeoFem, GeoModel, rayleighCoef, historyFn } from "../geofem/solver";
+import { GeoFemWasm } from "../geofem/geofemWasm";
 
 export const G0 = 9.80665;
 export type DynIn = {
@@ -139,4 +140,42 @@ export function correrDinamico(m: GeoModel, o: DynIn, progreso: (f: number, fase
     snapT, snapU, envU: env,
     seconds: (performance.now() - t0) / 1000, nudos: md.X.length, T6: md.ELE.length, gdl: fem.nfree, banda: fem.band,
   };
+}
+
+/** EL MISMO cálculo que correrDinamico con el motor C++ (WASM): modos (subespacio), peso, Newmark/HHT, empuje, envolvente y fotos
+ *  salen del C++ con el mismo orden de operaciones que el TS (tests/dinamico_wasm.ts: TS = WASM). El avance se manda cada ~1 %
+ *  (tandas de pasos); cancelar = terminar el Worker. */
+export async function correrDinamicoWasm(m: GeoModel, o: DynIn, progreso: (f: number, fase: string) => void = () => {}): Promise<DynOut> {
+  const t0 = performance.now();
+  progreso(0, "modos");
+  const nm = Math.max(3, o.modosRayleigh[0], o.modosRayleigh[1]);
+  const md = modeloDinamico(m, o.vs), fem = await GeoFemWasm.create(md, () => {});
+  try {
+    const r = fem.modes(nm);
+    const mo = { f: r.f, T: r.f.map((f) => 1 / f), mefx: r.mefx, masa: r.massTotal, E: md.MAT.map((q) => q[0]) };
+    const ray: [number, number] | null = o.xi > 0 ? rayleighCoef(o.xi, 2 * Math.PI * mo.f[o.modosRayleigh[0] - 1], 2 * Math.PI * mo.f[o.modosRayleigh[1] - 1]) : null;
+    const vig = o.watch?.length ? o.watch.map((n) => ({ nodo: n, nombre: `nudo ${n + 1}` })) : vigiladosPorDefecto(md);
+    const mu = muroDe(md), cara = mu && mu.elems.length ? mu : null;
+    const signo = cara ? (() => { const e = md.ELE[cara.elems[0]]; const gx = (md.X[e[0]] + md.X[e[1]] + md.X[e[2]]) / 3; return gx > md.X[cara.nodos[0]] ? 1 : -1; })() : 1;
+    const nst = Math.round(o.tEnd / o.dt);
+    const nsnap = Math.min(o.nsnap ?? 200, nst + 1), cada = Math.max(1, Math.ceil((nst + 1) / nsnap));
+    const agf = historyFn(o.acc), agS = new Float64Array(nst + 1); for (let s = 0; s <= nst; s++) agS[s] = agf(s * o.dt);
+    const dl = fem.dynLin({ alpha: o.alpha, dt: o.dt, ray, bRay: ray ? ray[1] : 0, signo, cada, ag: agS, watch: vig.map((q) => q.nodo), empE: cara ? cara.elems : [], empN: cara ? cara.nodos : [] });
+    progreso(0.02, "respuesta en el tiempo");
+    const tanda = Math.max(1, Math.floor(nst / 100));
+    for (let s = 0; s < nst;) { s = dl.paso(tanda); progreso(0.02 + 0.98 * s / nst, "respuesta en el tiempo"); }
+    const L = dl.leer(); dl.liberar();
+    const ag = new Float64Array(nst + 1);
+    const hist = (t: number) => { const p = o.acc; if (t < p[0] || t > p[p.length - 2]) return 0; for (let i = 2; i < p.length; i += 2) if (t <= p[i]) { const ta = p[i - 2], tb = p[i]; return tb > ta ? p[i - 1] + (p[i + 1] - p[i - 1]) * (t - ta) / (tb - ta) : p[i + 1]; } return p[p.length - 1]; };
+    for (let s = 0; s <= nst; s++) ag[s] = hist(s * o.dt);
+    const t = new Float64Array(nst + 1); for (let s = 0; s <= nst; s++) t[s] = s * o.dt;
+    return {
+      f: mo.f, T: mo.T, mefx: mo.mefx, masa: mo.masa, rayleigh: ray, E: mo.E,
+      t, ag,
+      watch: vig.map((q, j) => ({ nodo: q.nodo, nombre: q.nombre, x: md.X[q.nodo], z: md.Y[q.nodo], ux: L.hist[j].ux, aabs: Float64Array.from(L.hist[j].ax, (a, s) => a + ag[s]) })),
+      empuje: cara ? { peso: L.peso, t, din: L.Ed, nodos: cara.nodos, elems: cara.elems } : null,
+      snapT: L.snapT, snapU: L.snapU, envU: L.env,
+      seconds: (performance.now() - t0) / 1000, nudos: md.X.length, T6: md.ELE.length, gdl: fem.nfree, banda: fem.band,
+    };
+  } finally { fem.destroy(); }
 }
