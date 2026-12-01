@@ -9,6 +9,7 @@
 // Menú MALLA (pedido «¿se puede editar la malla?»): tamaño global, zonas de refinamiento (rectángulo / punto / línea dibujados con
 // su h), refinar cara y pie del talud, calidad (ángulo mínimo, nº de elementos y nudos, avisos), ver malla y numerar; remalla en vivo.
 type Stats = { nodes: number; elements: number; minAngle: number; meanEdge: number; h: number; refinas: { tipo: string; pts: [number, number][]; h: number; r?: number }[] };
+import { lupaTactil } from "./lupaTactil";
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
 const clic = (id: string) => () => $(id)?.click();
 const TOPE_ELEM = 1500;   // más elementos: el FS en el navegador suele pasar de ~15 s (medido: corte 2064 T6 → 25 s en Chrome; 841 T6 → 2 s)
@@ -65,7 +66,11 @@ export function montarMenus(): void {
   mbH(); new ResizeObserver(mbH).observe(nav); window.addEventListener("resize", mbH); window.addEventListener("scroll", mbH, { passive: true });
   // celular: el dedo sobre el modelo lee el valor (el toque no genera mousemove) — como geo_movil.js del APK
   const plotCv = $("plot"), stk = centro.querySelector(".stack");
-  if (plotCv && stk) { const mueve = (ev: Event) => { const t = (ev as TouchEvent).touches?.[0]; if (t) plotCv.dispatchEvent(new MouseEvent("mousemove", { clientX: t.clientX, clientY: t.clientY, bubbles: true })); }; stk.addEventListener("touchstart", mueve, { passive: true }); stk.addEventListener("touchmove", mueve, { passive: true }); }
+  // (1-dic-2026) lupaTactil: tocar = valor; arrastrar en horizontal o mantener 300 ms y arrastrar = lectura continua, globo ENCIMA del dedo
+  const hov = $("hover");
+  if (plotCv && stk && hov) lupaTactil(stk as HTMLElement, {
+    leer: (x, y) => { hov.textContent = ""; plotCv.dispatchEvent(new MouseEvent("mousemove", { clientX: x, clientY: y, bubbles: true })); const t = hov.textContent ?? ""; return t ? t.split(/\s{3,}/) : null; },
+  });
   // ---- pie: el texto largo va a Ayuda › Acerca de; queda la versión ----
   const pie = $("pieTxt"); if (pie) pie.hidden = true;
   // ---- pestañas de resultados sobre el modelo ----

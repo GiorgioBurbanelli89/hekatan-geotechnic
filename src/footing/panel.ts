@@ -2,6 +2,7 @@
 // Entradas a la izquierda; a la derecha la planta con el mapa de presión de contacto, el corte con el bulbo
 // Δσz frente a m·σor (zona de influencia) y la tabla de resultados con su fuente (GEO5 / literatura).
 import { Pane } from "tweakpane";
+import { lupaTactil } from "../ui/lupaTactil";
 import { calcularZapata, ZAPATA_GUERRA, type ZapataDatos, type ZapataResultado } from "./zapata";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -235,7 +236,9 @@ function dibujarCorte(r: ZapataResultado) {
 }
 
 /** Globo del hover (fondo oscuro, texto claro, como los de Struct/Math Studio), pegado al cursor sin salirse. */
+let dedo = false, lineasDedo: string[] | null = null;          // con el dedo (lupaTactil) el globo va ENCIMA del dedo, fuera del lienzo
 function globo(g: CanvasRenderingContext2D, px: number, py: number, lineas: string[], W: number, H: number) {
+  if (dedo) { lineasDedo = lineas; return; }
   g.font = "12px Consolas"; const w = Math.max(...lineas.map((l) => g.measureText(l).width)) + 16, h = lineas.length * 16 + 10;
   let x = px + 14, y = py + 14; if (x + w > W - 4) x = px - 14 - w; if (y + h > H - 4) y = py - 14 - h; x = Math.max(4, x); y = Math.max(4, y);
   g.fillStyle = "rgba(20,28,40,.92)"; g.strokeStyle = "#f0b400"; g.lineWidth = 1;
@@ -316,7 +319,12 @@ export function montarZapata(volver: () => void): void {
   // hover con mouse y táctil (pointer events); al salir se repinta limpio
   for (const [id, fn] of [["zapPlanta", hoverPlanta], ["zapCorte", hoverCorte]] as [string, (e: PointerEvent) => void][]) {
     const cv = $<HTMLCanvasElement>(id); cv.style.touchAction = "pan-y";   // tocar = ver el valor; arrastrar en horizontal = recorrer; vertical sigue desplazando la página
-    cv.addEventListener("pointermove", fn); cv.addEventListener("pointerdown", fn);
+    const raton = (e: PointerEvent) => { if (e.pointerType !== "touch") fn(e); };          // el dedo lo maneja lupaTactil (arrastre, lupa, globo encima)
+    cv.addEventListener("pointermove", raton); cv.addEventListener("pointerdown", raton);
+    lupaTactil(cv, {
+      leer: (x, y) => { dedo = true; lineasDedo = null; try { fn({ clientX: x, clientY: y } as PointerEvent); } finally { dedo = false; } return lineasDedo; },
+      limpiar: () => { if (ultimo) (id === "zapPlanta" ? dibujarPlanta : dibujarCorte)(ultimo); },
+    });
     cv.addEventListener("pointerleave", (e) => { if (ultimo && e.pointerType !== "touch") (id === "zapPlanta" ? dibujarPlanta : dibujarCorte)(ultimo); });
   }
   $<HTMLButtonElement>("zapReset").addEventListener("click", () => { datos = { ...ZAPATA_GUERRA }; construir(); calcular(); });
