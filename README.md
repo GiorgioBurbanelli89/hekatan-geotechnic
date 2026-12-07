@@ -1,101 +1,81 @@
 # Hekatan Geotechnic
 
-**Sitio público:** https://giorgioburbanelli89.github.io/hekatan-geotechnic/ (rama `gh-pages`, `npm run deploy`).
+[![Demo en vivo](https://img.shields.io/badge/%E2%96%B6%20demo-en%20vivo-2ea44f)](https://giorgioburbanelli89.github.io/hekatan-geotechnic/)
+[![Licencia MIT](https://img.shields.io/badge/licencia-MIT-green)](LICENSE)
 
-GeoFEM en el navegador: estabilidad de taludes por **reducción de resistencia** (SRM) con elementos T6 en
-deformación plana y Drucker-Prager. Es un port fiel del driver de Hekatan Python que reproduce a GEO5 2024
-(GeoFEM) a 12 cifras por punto de Gauss en la Demo04 (3 etapas: peso propio, sobrecarga, ancla).
+**Estabilidad de taludes y muros por elementos finitos en el navegador, con el mismo algoritmo que GEO5 GeoFEM.**
 
-- `src/geofem/solver.ts` — el solver (todo extraído de GEO5 o medido en su *course of analysis*, nada de libro).
-- `src/geofem/band.ts` — LU en banda no simétrica con Cuthill-McKee inverso (como el skyline de GEO5).
-- `src/viewer/` — visor Canvas con la escala y paleta de GEO5 medidas en sus capturas.
-- `public/models/demo04.json` — malla exacta del InputFile de GEO5 (628 nudos, 287 T6).
+### ▶ Pruébalo ya · Try it now
+**https://giorgioburbanelli89.github.io/hekatan-geotechnic/** — abre la Demo04 de GEO5 y la calcula en segundos.
 
-## Muro cantilever = «Rigid body» de GEO5
+![Demo04 de GEO5: talud en 3 etapas, estado de falla, FS = 1.6935 (GEO5: 1.69)](docs/img/demo04_talud_fs.png)
 
-Una orden del `.hgeo` mete un muro de hormigón:
+---
 
-```
-suelo HORMIGON E=30000000 nu=0.2 phi=0 c=0 gamma=24
-muro  HORMIGON x=12 H=4 [fuste=0.35 zapata=0.35 talon=1.5 dedo=0.6 emp=0.9]
-```
+## Español
 
-`x` = cara vista del fuste, `H` = altura vista sobre el terreno de delante, `emp` = profundidad de la BASE.
-Sin las dimensiones se predimensionan con H (B≈0.6H, fuste y zapata≈H/12, dedo≈B/4). También se dibuja con
-la herramienta **muro** (dos clics: pie de la cara vista y coronación) y se ajusta con sus sliders.
+### Qué hace
+- **Taludes por reducción de resistencia (SRM)**: elementos T6 en deformación plana, Mohr-Coulomb o Drucker-Prager, por **etapas** (peso propio, sobrecarga, anclaje…).
+- **Métodos analíticos** a la par: Bishop y Fellenius (círculo), con la pestaña *Analítico vs FEM*.
+- **Agua**: nivel freático, coeficiente Ru o presión de poros dada.
+- **Muro en voladizo**: como *Rigid body* de GEO5, verificación de vuelco, deslizamiento y capacidad portante (Coulomb, Mazindrani, Jáky) y el muro en **sólidos H8 3D**.
+- **Dinámico lineal** (Newmark, sismo en la base con acelerograma propio).
+- **Editor `.hgeo` + dibujo + mallador propio**; importa DXF y resultados de GEO5.
 
-Qué hace, exactamente lo que hace el *Rigid body* de GEO5:
+![Muro en voladizo sobre talud: desplazamiento en el estado de falla](docs/img/muro_cantilever.png)
 
-- el hormigón es una **región elástica**: el return-map no se activa nunca y la reducción de resistencia (SRM)
-  **no le toca** → retiene el relleno, cambia los desplazamientos y la superficie de falla, y el FS;
-- el **terreno** pasa por la cara vista del muro y por su coronación, y detrás queda el **relleno retenido**
-  hasta el nivel de la coronación (el `.hgeo` sigue guardando el terreno NATURAL más la orden `muro`);
-- la cara vista lleva un talud mínimo de 6 cm: una interfaz de GEO5 es y(x) y no admite vertical exacta;
-- la malla se **gradúa** junto al muro (un fuste de 0.35 m dentro de una malla de 1.6 m es un rasgo mucho más
-  pequeño que h: con un solo h global el refinamiento se dispara).
+### Ejemplos (enlace directo `?ejemplo=`)
+| Ejemplo | Enlace |
+|---|---|
+| Demo04 de GEO5 (malla exacta, 3 etapas) | [abrir](https://giorgioburbanelli89.github.io/hekatan-geotechnic/) |
+| Muro cantilever (Rigid body + verificación + H8) | [?ejemplo=muro](https://giorgioburbanelli89.github.io/hekatan-geotechnic/?ejemplo=muro) |
+| Talud con agua (freático o Ru) | [?ejemplo=talud_gwt](https://giorgioburbanelli89.github.io/hekatan-geotechnic/?ejemplo=talud_gwt) |
+| Muro de Manabí por etapas (7 etapas) | [?ejemplo=manabi_etapas](https://giorgioburbanelli89.github.io/hekatan-geotechnic/?ejemplo=manabi_etapas) |
+| Zapata aislada de Guerra (GEO5 Spread Footing) | [?ejemplo=zapata_guerra](https://giorgioburbanelli89.github.io/hekatan-geotechnic/?ejemplo=zapata_guerra) |
+| Dibuja tu talud (editor `.hgeo`) | [?ejemplo=hgeo](https://giorgioburbanelli89.github.io/hekatan-geotechnic/?ejemplo=hgeo) |
 
-Lo que **no** hace (y no pretende): los esfuerzos M/V/N del fuste, que en GEO5 son el otro modelo, *Beam*
-(elemento línea empotrado: solo la pantalla, sin talón ni puntera). Y el contacto suelo-muro está **pegado**
-(nudos compartidos), como en GEO5 sin elementos de contacto: en modelos al límite eso concentra tensión en la
-esquina de la coronación y el peldaño SRF=1 puede diverger. El remedio de GEO5 es el frame *Contacts*.
+### Cómo se verifica
+- **GEO5 2024 GeoFEM, Demo04** (628 nudos, 287 T6, 3 etapas): reproduce a GEO5 **a 12 cifras por punto de Gauss**; el registro de iteraciones coincide **142/142 a 0.0e+00**. FS de la etapa 1 en la web: 1.6935 (GEO5: 1.69).
+- **Taludes con agua**: GEO5 da FS 1.98 → 1.76 (freático) y 1.98 → 1.42 (Ru = 0.3); los ejemplos llevan esos valores para comparar.
+- **Muro en sólidos H8** contra SAP2000 por OAPI, nudo a nudo: peor diferencia **4e-9 %** (612 nudos, 330 hexaedros).
+- **Verificación analítica**: Coulomb con δ = 0 y trasdós vertical se reduce a Rankine a 1e-16.
 
-Comprobación: `npx tsx tests/muro_check.ts examples/muro_cantilever.hgeo` compara tres modelos con la misma
-malla — talud natural, el mismo relleno retenido pero TODO de suelo, y relleno + muro — y verifica que el
-hormigón no plastifica (ε_pl = 0 exacto en sus puntos de Gauss).
+---
 
-## El muro de contención, por los tres caminos
+## English
 
-Un muro de contención se pregunta tres cosas distintas y el programa las responde por separado:
+**Finite-element slope and retaining-wall stability in the browser, using the same algorithm as GEO5 GeoFEM.**
 
-| pregunta | camino | dónde |
+**▶ Try it now:** https://giorgioburbanelli89.github.io/hekatan-geotechnic/
+
+- Strength-reduction (SRM) with T6 plane-strain elements, Mohr-Coulomb or Drucker-Prager, staged construction; Bishop/Fellenius side by side.
+- Water table, Ru or given pore pressure; cantilever wall as GEO5 *Rigid body* with overturning/sliding/bearing checks and 3D H8 solids; linear dynamic (Newmark).
+- `.hgeo` editor, drawing and own mesher; DXF and GEO5 results import. Examples open with `?ejemplo=<id>` (table above).
+- **Verification:** GEO5 2024 Demo04 matched to 12 digits per Gauss point (142/142 iterations identical); H8 wall vs SAP2000 4e-9 %.
+- Interface in Spanish (no English UI yet); result field names follow GEO5 (in English).
+
+---
+
+## Familia Hekatan · Hekatan family
+| Programa | Para qué · What for | Abrir |
 |---|---|---|
-| ¿vuelca, desliza, aplasta el terreno? | cuerpo rígido + empuje de Coulomb | panel **Muro de contención** (`src/wall/verify.ts`) |
-| ¿cuánto se mueve y por dónde falla el talud CON el muro? | GeoFEM T6, muro = *Rigid body* | la gráfica de siempre (`src/geofem/`) |
-| ¿cuánto flexa el muro y qué tensión hay dentro? | **sólidos H8 en 3D** | botón *resolver el muro en sólidos H8* (`src/solid/`) |
+| **Hekatan Struct** | Estructuras FEM · structural FEM | [web](https://giorgioburbanelli89.github.io/hekatan-struct-lineal/workspace/) |
+| **Hekatan Geotechnic** | Taludes y muros (GeoFEM) · slopes & walls | [web](https://giorgioburbanelli89.github.io/hekatan-geotechnic/) |
+| **Hekatan CAE (demos)** | Conexiones y piezas, resultados ya calculados · connections, precomputed results | [web](https://giorgioburbanelli89.github.io/hekatan-cae-demos/) |
+| **Hekatan LISP** | Hojas de cálculo simbólicas · symbolic worksheets | [web](https://giorgioburbanelli89.github.io/hekatan-lisp/) |
+| **Hekatan Math Studio** | Ecuaciones por nodos, simbólico, CAD · node-based equations | [web](https://giorgioburbanelli89.github.io/hekatan-mathstudio-web/) |
+| **Hekatan Lab** | MATLAB `.m` → reporte · MATLAB `.m` → report | [web](https://giorgioburbanelli89.github.io/hekatan-lab/) · [Windows](https://github.com/GiorgioBurbanelli89/hekatan-lab/releases/latest) |
+| **Hekatan Code** | Una hoja en 20+ lenguajes · one sheet, 20+ languages | [web](https://giorgioburbanelli89.github.io/hekatan-code/) |
+| **Hekatan Modelos** | Formatos de archivo para escribir modelos (también con IA) · file formats | [repo](https://github.com/GiorgioBurbanelli89/hekatan-modelos) |
 
-### Verificación analítica (el módulo *Cantilever Wall* de GEO5)
+## Canales · Channels
+[YouTube @hekatanengineers](https://www.youtube.com/@hekatanengineers) ·
+[Telegram Hekatan Struct](https://t.me/+O8LNWA-kfuszZmI5) ·
+[Telegram Hekatan Engineers](https://t.me/+q4ncaHE85t43Yjgx) ·
+[LinkedIn — Jorge Burbano](https://www.linkedin.com/in/jorge-burbano-037444113/) ·
+[TikTok @hekatan.engineers](https://www.tiktok.com/@hekatan.engineers)
 
-Extraído de `CantileverWall_5.dll` (GEO5 2024): las teorías que calcula son **Coulomb, Caquot-Kerisel,
-Müller-Breslau, Mazindrani y Absi** (activo `g5ap_*` y pasivo `g5pp_*`), en reposo **Jáky**; verifica
-`Coef_overturning_wall`, `Coef_sliding_wall`, `Coef_bearingcapacity_wall`, `AllowableEccentricity` y
-`Coef_resist_slip_surface`; y reparte la presión bajo la zapata en **rectangular o triangular**
-(`Souc_obd_*` / `Souc_troj`). Implementado: Coulomb (activo y pasivo), Mazindrani, Jáky, y las cuatro
-verificaciones con el reparto de presión de los dos tipos. Todo sale del propio `.hgeo`: el relleno es el
-suelo detrás del talón, el apoyo el de bajo la zapata, y la sobrecarga la de la etapa.
+## Licencia · License
+MIT — ver [LICENSE](LICENSE). Es una ayuda de ingeniería: la revisión con la norma y la firma son del ingeniero responsable.
 
-Comprobado (`npx tsx tests/muro_verif.ts`): Coulomb con δ=0 y trasdós vertical **se reduce a Rankine a
-1e-16**, Kp = 1/Ka, Mazindrani con β=0 = Rankine, Jáky = 1−sinφ, δ↑ baja Ka y β↑ lo sube.
-
-### Sólidos H8 en 3D
-
-`src/solid/cpp/hex8_wasm.cpp` es el **mismo fichero** de Hekatan Struct, copiado sin tocar y compilado
-aquí solo (`build_wasm_solid.sh`). Su opción de modos incompatibles (Wilson-Taylor) es el
-*Incompatible Bending Modes* que SAP2000 trae **activado por defecto**:
-
-$$\text{H8 con modos incompatibles} = \text{SAP2000 Solid (InComp)} = \text{Abaqus } \mathtt{C3D8I}$$
-$$\text{H8 clásico} = \text{SAP2000 sin modos} = \text{Abaqus } \mathtt{C3D8}$$
-
-Comprobado (`npx tsx tests/muro_solido_sap.ts`) contra SAP2000 por OAPI, **nudo a nudo**, con las mismas
-referencias que arbitran en Struct: peor diferencia **4e-9 %** en los tres casos (empuje, H8 clásico, y
-peso propio + relleno sobre el talón), 612 nudos y 330 hexaedros.
-**ETABS no entra en esta comparación: ETABS no tiene elementos sólidos** (`SolidObj` solo existe en la
-OAPI de SAP2000). Los árbitros de sólidos son SAP2000 y Abaqus.
-
-```
-npm install
-npm run dev        # http://localhost:4700
-npm test           # corre la Demo04 en Node y deja tests/out/demo04_ts.log (mismo formato que Hekatan Python)
-npm run build      # dist/ para GitHub Pages (DEPLOY_BASE=/hekatan-geotechnic/)
-```
-```
-npx tsx tests/run_hgeo.ts examples/muro_cantilever.hgeo    # cualquier .hgeo por la cadena completa
-npx tsx tests/muro_verif.ts                                # empujes y verificación del muro (casos exactos)
-npx tsx tests/muro_solido_sap.ts                           # solidos H8 nudo a nudo contra SAP2000
-node tests/check_muro.mjs                                  # el muro dibujado con el raton, en el navegador
-node tests/check_muro_panel.mjs                            # el panel de verificacion + los solidos, en el navegador
-```
-Verificación: `cmp_iterlogs_key.py matlab_exact_3et.log tests/out/demo04_ts.log` → 142/142 iteraciones a 0.0e+00.
-
-## Licencia
-
-MIT — ver [LICENSE](LICENSE). Puedes usar, copiar y modificar el código; solo conserva el aviso de copyright.
+Detalle técnico (muro = Rigid body, los tres caminos, verificación analítica, sólidos H8, comandos npm): [docs/TECNICO.md](docs/TECNICO.md).
